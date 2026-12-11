@@ -94,7 +94,7 @@ def parse_model_filename(filename):
     filename = os.path.basename(filename)
     info = {'filename': filename, 'prefix': '', 'return_pct': '', 'threshold': '', 'auc': '', 'epoch': '', 'time': ''}
     
-    # 提取模型前缀 (model_loss, model_realistic 等)
+    # 提取模型前缀 (model_loss, model_auc 等)
     prefix_match = re.match(r'^(model_[a-z]+)', filename)
     if prefix_match:
         info['prefix'] = prefix_match.group(1)
@@ -629,16 +629,10 @@ def select_model(models):
     for i, fname in enumerate(models):
         info = parse_model_filename(fname)
 
-        # 格式化显示
-        # 注意：'model_realistic' 是 2026-09-27 之前的前缀（按验证集收益 argmax 选模，
-        # 属 winner's curse）。新前缀 'model_ic' 按逐日判别力选模。旧文件仍能识别。
+        # 两个候选模型：model_loss 按验证集 loss 选模，model_auc 按验证集逐日 AUC 选模。
         prefix_display = {
             'model_loss': '模型(按loss)',
-            'model_ic': '模型(按判别力)',
-            'model_realistic': '模型(按实战收益率·旧)',
-            'modelA': '模型(按loss)',
-            'modelA_realistic': '模型(按实战收益率·旧)',
-            'modelA_loss': '模型(按loss)',
+            'model_auc': '模型(按逐日AUC)',
         }.get(info['prefix'], info['prefix'])
 
         detail_parts = []

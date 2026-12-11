@@ -159,7 +159,7 @@ python src/run.py --begin 2023-03-01          # 容错：2023-03-01 / 2023/03/01
 
 评估只加载所选模型所在 run 目录归档的 `normalizer.pkl`；该文件缺失时直接报错，不借用全局 `src/normalizer.pkl`（它是共享单文件，重新拟合会覆盖，会让旧 run 的输入分布静默改变）。`run.py`、`attn_analysis.py`、`signal_flow.py`、`visualize_attention.py` 都按模型所在目录取归一化器。
 
-> **目录即模型**：每次训练创建独立 run 目录 `out/<label>/`（label 由 `--label` 必填指定，重名拒绝启动），该次训练的模型（`model_loss_*.pth` / `model_ic_*.pth`）、训练日志 CSV、配置快照 `config_snapshot.json`、归档的 `normalizer.pkl` 与 `other/market_index.json`，以及后续评估产物（每日统计 JSON、分类可视化 PNG、看板 HTML）都集中在这个目录里。同一 run 的两个候选模型会成对出现在选择列表中，评估产物按模型命名，互不覆盖。
+> **目录即模型**：每次训练创建独立 run 目录 `out/<label>/`（label 由 `--label` 必填指定，重名拒绝启动），该次训练的模型（`model_loss_*.pth` / `model_auc_*.pth`）、训练日志 CSV、配置快照 `config_snapshot.json`、归档的 `normalizer.pkl` 与 `other/market_index.json`，以及后续评估产物（每日统计 JSON、分类可视化 PNG、看板 HTML）都集中在这个目录里。同一 run 的两个候选模型会成对出现在选择列表中，评估产物按模型命名，互不覆盖。
 
 > EquiNet专注模型训练体系，本身不提供实际可实际应用的回测、交易、成本控制等逻辑
 
@@ -182,11 +182,11 @@ model_loss_top1_p1_11pct_thr0_485_auc0_6182_ep29_1214_1930.pth
   │         │    │          └── 阈值
   │         │    └── 收益率
   │         └── TOP_K
-  └── 模型类型（model_loss / model_ic）
+  └── 模型类型（model_loss / model_auc）
 ```
 
 model_loss - 按验证集 loss 选出的最佳模型
-model_ic - 按验证集逐日 IC 选出的最佳模型
+model_auc - 按验证集逐日 AUC 选出的最佳模型（有效预测日 < 2 或逐日 AUC 不可算时退回 pooled AUC，训练日志会显式警告）
 top1 - `TOP_K`（默认 1，即预测分数前 1% 的样本；范围是整个测试集合并后的 1%，不是每天取 1 只）
 p1_11pct - 该模型在测试集 Top1% 样本上的平均收益率 +1.11%；负值写成 `n`，如 `n0_57pct` = −0.57%
 thr0_485 - 测试集按预测分数排序后第 Top1% 名样本的分数 0.485（预测值 ≥ 0.485 即落入 Top1%）

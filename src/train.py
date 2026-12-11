@@ -7,7 +7,7 @@ EquiNet 模型训练脚本
   尺度/形状/中心化三项损失，只约束表征分布，不参与任务判决
 - 使用 BalancedBCE / PairwiseWeightedBCE 损失函数
 - 学习率调度：预热 + 退火，按优化步更新（见 TrainingConfig.LR_*）
-- 训练时在验证集上评估，按验证集 loss 和逐日 IC 选择最佳模型
+- 训练时在验证集上评估，按验证集 loss 和逐日 AUC 选择最佳模型
 - 训练结束后用最佳模型在测试集上做最终评估
 '''
 
@@ -85,7 +85,7 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
         batches_per_epoch: 每轮批次数
         feature_normalizer: 特征归一化器实例
         run_dir: 本次训练的 run 目录（create_run_dir 创建）。所有训练产物
-                 （model_loss/model_realistic 的 .pth、epoch_returns CSV）
+                 （model_loss/model_auc 的 .pth、epoch_returns CSV）
                  都落在该目录内；None 时兜底到 DataConfig.OUTPUT_DIR。
         record_snapshots: None 时取 TrainingConfig.RECORD_SNAPSHOTS；开启后每轮落盘 logits 与权重
                  （见 snapshot_recorder.py）。
@@ -214,25 +214,21 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
     best_return_at_best_loss = 0.0
     best_auc_at_best_loss = 0.0
     best_threshold_at_best_loss = 0.0
-    best_realistic_return_at_best_loss = 0.0
     best_daily_auc_at_best_loss = float('nan')
-    best_ic_at_best_loss = float('nan')
 
     # 按逐日判别力保存的最佳模型（预热结束后）
     #
-    # 为什么换成 IC：这里原来是 `realistic_return > best_realistic_return`——
-    # 在约 243 天的验证集上对**收益**无条件取 argmax。这个量的标准误约 0.5%，
-    # 也就是说在噪声主导的数上挑最大值，是典型的 winner's curse：
-    # 挑出来的 epoch 到测试集必然回落。IC 的日间方差比收益小一到两个量级，
-    # 且不吃「哪几天整体好」这种无法交易的部分。
-    best_ic = -float('inf')
-    best_ic_epoch = 0
-    best_model_by_ic = None
-    best_return_at_best_ic = 0.0
-    best_auc_at_best_ic = 0.0
-    best_daily_auc_at_best_ic = float('nan')
-    best_threshold_at_best_ic = 0.0
-    best_return_value_at_best_ic = 0.0
+    # 为什么用逐日 AUC：这里原来按「收益 argmax」选模——在约 243 天的验证集上
+    # 对**收益**无条件取最大值。这个量的标准误约 0.5%，等于在噪声主导的数上
+    # 挑最大值，是典型的 winner's curse：挑出来的 epoch 到测试集必然回落。
+    # 逐日 AUC 不吃「哪几天整体好」这种无法交易的成分，是模型自己的判别力指标。
+    best_daily_auc = -float('inf')
+    best_daily_auc_epoch = 0
+    best_model_by_daily_auc = None
+    best_return_at_best_daily_auc = 0.0
+    best_auc_at_best_daily_auc = 0.0
+    best_threshold_at_best_daily_auc = 0.0
+    best_return_value_at_best_daily_auc = 0.0
 
     # 逐日指标是否可用（依赖 eval_day_indices）。退化时只警告一次，不刷屏。
     daily_metrics_available = None
@@ -488,26 +484,28 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
               f'AUC(pooled): {stats["auc"]:.4f}, AUC(逐日): {_fmt_or_na(stats.get("daily_auc"))}, '
               f'Prec@10%: {stats["precision_top10"]:.3f}, Prec@3%: {stats["precision_top3"]:.3f}, '
               f'Prec@1%: {stats["precision_top1"]:.3f} (基线: {stats["base_positive_rate"]:.3f})')
-        print(f'         逐日判别力: IC {_fmt_or_na(stats.get("ic_mean"), "{:+.4f}")}, '
-              f'ICIR {_fmt_or_na(stats.get("icir"), "{:+.3f}")}, '
-              f'IC的t值 {_fmt_or_na(stats.get("ic_t"), "{:+.2f}")}, '
-              f'日Top{DataConfig.TOP_K}%命中率 {_fmt_or_na(stats.get("daily_precision"), "{:.3f}")} '
+        print(f'         逐日口径: 日Top{DataConfig.TOP_K}%命中率 '
+              f'{_fmt_or_na(stats.get("daily_precision"), "{:.3f}")} '
               f'(统计天数 {stats.get("eval_days", 0)})')
         print(f'         表示正则: VISReg {avg_visreg:.4f} '
               f'(λ={RegularizationConfig.VISREG_MAIN_WEIGHT}), '
               f'Embedding逐维std均值 {avg_z_std:.3f} '
               f'(目标 {RegularizationConfig.TARGET_STD})')
         print(f'         Embedding 梯度范数: {avg_embed_grad:.4e}')
-        if daily_metrics_available is None:
-            daily_metrics_available = bool(stats.get('eval_days', 0) >= 2 and
-                                           np.isfinite(stats.get('ic_mean', np.nan)))
-            if not daily_metrics_available:
-                print(f'         ⚠ 本轮拿不到逐日指标（eval_day_indices 缺失或每日样本过少），'
+        # 逐日口径是否成立：至少两个有效预测日且 daily_auc 有限。
+        # 只有一天时 AUC 仍是有限值，但它没有日间波动，不能当「逐日」用。
+        use_daily = bool(stats.get('eval_days', 0) >= 2 and
+                         np.isfinite(stats.get('daily_auc', np.nan)))
+        # 口径变化时告警（首次、以及后续轮次退回/恢复逐日时都要说）
+        if daily_metrics_available != use_daily:
+            daily_metrics_available = use_daily
+            if not use_daily:
+                print(f'         ⚠ 本轮拿不到逐日指标（eval_day_indices 缺失或有效日数 < 2），'
                       f'选模已退回 pooled AUC；该口径会把跨日行情算成判别力，不要拿它下结论。')
             elif stats.get('eval_days', 0) < DataConfig.MIN_EVAL_DAYS:
                 print(f'         ⚠ {eval_label}只有 {stats.get("eval_days", 0)} 个预测日'
-                      f'（建议 ≥ {DataConfig.MIN_EVAL_DAYS}）：在这个天数上 IC 的日间波动很大，'
-                      f'选 epoch 看 ICIR，别看单期收益。')
+                      f'（建议 ≥ {DataConfig.MIN_EVAL_DAYS}）：在这个天数上逐日 AUC 的日间'
+                      f'波动仍然偏大，不要拿单轮差异下结论。')
         print(f'         预测均值: {stats["pred_mean"]:.3f}, 高置信(>0.7): {stats["high_conf_count"]}, 低置信(<0.2): {stats["low_conf_count"]}')
         daily_str = f', 日Top{DataConfig.TOP_K}%收益: {stats["daily_top_return"]*100:+.2f}%' if stats.get("daily_top_return") is not None else ''
         print(f'         Top{DataConfig.TOP_K}%收益: {stats["top_return"]*100:+.2f}%{daily_str}')
@@ -527,9 +525,6 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
             'val_loss': val_loss,
             'auc': stats['auc'],
             'daily_auc': stats.get('daily_auc'),
-            'ic_mean': stats.get('ic_mean'),
-            'icir': stats.get('icir'),
-            'ic_t': stats.get('ic_t'),
             'daily_precision': stats.get('daily_precision'),
             'eval_days': stats.get('eval_days', 0),
             'precision_top10': stats['precision_top10'],
@@ -569,7 +564,6 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
                     'val_loss': f'{val_loss:.6f}',
                     'auc': f'{stats["auc"]:.4f}',
                     'daily_auc': _fmt_or_na(stats.get('daily_auc'), '{:.4f}', ''),
-                    'ic_mean': _fmt_or_na(stats.get('ic_mean'), '{:+.4f}', ''),
                     'train_logit_mean': f'{train_logits.mean():+.5f}',
                     'train_logit_std': f'{train_logits.std():.5f}',
                     'val_logit_mean': f'{np.mean(val_logits):+.5f}',
@@ -588,10 +582,7 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
         # 早停检测（基于验证集指标）
         improved, improve_reason = early_stopping.check_improve(
             avg_loss=val_loss,
-            top_return=stats['top_return'],
-            auc=stats['auc'],
-            threshold=stats['top_threshold'],
-            ic=stats.get('ic_mean'),          # 首选判据；拿不到时内部退化到收益
+            daily_auc=stats.get('daily_auc') if use_daily else None,
         )
 
         if improved:
@@ -604,14 +595,12 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
         # 按loss保存最佳模型（基于验证集指标）
         realistic_return = stats['realistic_stats']['avg_realistic_return'] if stats.get('realistic_stats') else 0.0
 
-        # 选模主键：优先逐日 IC，其次逐日 AUC，最后才退回 pooled AUC。
-        # 三者都不依赖全局阈值，也不把「哪几天整体好」算成选股能力。
-        sel_key = stats.get('ic_mean')
-        if sel_key is None or not np.isfinite(sel_key):
-            sel_key = stats.get('daily_auc')
-        if sel_key is None or not np.isfinite(sel_key):
-            sel_key = stats.get('auc', 0.5)
-        sel_key = float(sel_key)
+        # 选模主键：逐日 AUC；逐日口径不成立时退回 pooled AUC（上面已警告）。
+        # 两者都不依赖全局阈值，也不把「哪几天整体好」算成选股能力。
+        if use_daily:
+            sel_key = float(stats['daily_auc'])
+        else:
+            sel_key = float(stats.get('auc', 0.5))
 
         # 硬门槛已删除。原条件是 top_return >= 0.006 且 auc > 0.69，
         # 它会让低于门槛的 epoch 永远不落盘 —— 「过不了 70%」是这么来的，不是模型上限。
@@ -623,28 +612,23 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
                 best_return_at_best_loss = stats['top_return']
                 best_auc_at_best_loss = stats['auc']
                 best_threshold_at_best_loss = stats['top_threshold']
-                best_realistic_return_at_best_loss = realistic_return
                 best_daily_auc_at_best_loss = stats.get('daily_auc', float('nan'))
-                best_ic_at_best_loss = stats.get('ic_mean', float('nan'))
                 print(f'         ✓ 新最佳模型（{eval_label} loss）！Loss: {best_loss:.4f}, '
-                      f'逐日AUC: {_fmt_or_na(best_daily_auc_at_best_loss)}, '
-                      f'IC: {_fmt_or_na(best_ic_at_best_loss, "{:+.4f}")} (第{best_loss_epoch}轮)')
+                      f'逐日AUC: {_fmt_or_na(best_daily_auc_at_best_loss)} (第{best_loss_epoch}轮)')
 
         # 按逐日判别力保存最佳模型（基于验证集指标）
         if (epoch + 1) > warmup_epochs:
-            if sel_key > best_ic:
-                best_ic = sel_key
-                best_ic_epoch = epoch + 1
-                best_model_by_ic = copy.deepcopy(model.state_dict())
-                best_return_at_best_ic = stats['top_return']
-                best_auc_at_best_ic = stats['auc']
-                best_daily_auc_at_best_ic = stats.get('daily_auc', float('nan'))
-                best_threshold_at_best_ic = stats['top_threshold']
-                best_return_value_at_best_ic = realistic_return
+            if sel_key > best_daily_auc:
+                best_daily_auc = sel_key
+                best_daily_auc_epoch = epoch + 1
+                best_model_by_daily_auc = copy.deepcopy(model.state_dict())
+                best_return_at_best_daily_auc = stats['top_return']
+                best_auc_at_best_daily_auc = stats['auc']
+                best_threshold_at_best_daily_auc = stats['top_threshold']
+                best_return_value_at_best_daily_auc = realistic_return
                 print(f'         ✓ 新最佳模型（{eval_label}判别力）！'
-                      f'IC: {_fmt_or_na(stats.get("ic_mean"), "{:+.4f}")}, '
-                      f'逐日AUC: {_fmt_or_na(best_daily_auc_at_best_ic)}, '
-                      f'实战: {realistic_return*100:+.1f}% (第{best_ic_epoch}轮)')
+                      f'逐日AUC: {_fmt_or_na(stats.get("daily_auc"))}, '
+                      f'实战: {realistic_return*100:+.1f}% (第{best_daily_auc_epoch}轮)')
 
         print("-" * 60)
 
@@ -665,10 +649,11 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
     print(f"训练完成！")
     eval_label = "验证集" if has_val else "测试集"
     print(f"最佳模型（按{eval_label} loss）: 第{best_loss_epoch}轮, Loss: {best_loss:.4f}, "
-          f"逐日AUC: {_fmt_or_na(best_daily_auc_at_best_loss)}, IC: {_fmt_or_na(best_ic_at_best_loss, '{:+.4f}')}")
-    print(f"最佳模型（按{eval_label}判别力）: 第{best_ic_epoch}轮, "
-          f"IC: {_fmt_or_na(best_ic, '{:+.4f}')}, 逐日AUC: {_fmt_or_na(best_daily_auc_at_best_ic)}, "
-          f"实战收益率: {best_return_value_at_best_ic*100:+.1f}%, Top1%: {best_return_at_best_ic*100:+.2f}%")
+          f"逐日AUC: {_fmt_or_na(best_daily_auc_at_best_loss)}")
+    print(f"最佳模型（按{eval_label}判别力）: 第{best_daily_auc_epoch}轮, "
+          f"逐日AUC: {_fmt_or_na(best_daily_auc)}, "
+          f"实战收益率: {best_return_value_at_best_daily_auc*100:+.1f}%, "
+          f"Top1%: {best_return_at_best_daily_auc*100:+.2f}%")
 
     # 此刻才构建测试集评估数据集（训练期间不消费，延后构建缩短训练前等待）
     print("创建测试集评估数据集（训练结束后仅评估一次）...")
@@ -687,9 +672,9 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
     save_loss_return = best_return_at_best_loss
     save_loss_threshold = best_threshold_at_best_loss
     save_loss_auc = best_auc_at_best_loss
-    save_ic_return = best_return_at_best_ic
-    save_ic_threshold = best_threshold_at_best_ic
-    save_ic_auc = best_auc_at_best_ic
+    save_auc_return = best_return_at_best_daily_auc
+    save_auc_threshold = best_threshold_at_best_daily_auc
+    save_auc = best_auc_at_best_daily_auc
 
     if len(test_eval_inputs) > 0:
         print("\n" + "=" * 60)
@@ -718,9 +703,9 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
             test_return = test_stats_loss['top_return']
 
         # 评估按逐日判别力选出的最佳模型
-        if best_model_by_ic is not None:
-            model.load_state_dict(best_model_by_ic)
-            test_stats_ic = evaluate_model(
+        if best_model_by_daily_auc is not None:
+            model.load_state_dict(best_model_by_daily_auc)
+            test_stats_auc = evaluate_model(
                 model, test_eval_inputs, test_eval_targets, test_eval_cumulative_returns,
                 device,
                 eval_day_indices=test_eval_day_indices,
@@ -728,12 +713,12 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
                 criterion=test_eval_criterion,
                 tradeable_mask=test_eval_tradeable_mask
             )
-            _print_eval_summary("测试集·按判别力选出的模型", test_stats_ic)
+            _print_eval_summary("测试集·按逐日AUC选出的模型", test_stats_auc)
             # 用测试集指标覆盖保存指标
-            save_ic_return = test_stats_ic['top_return']
-            save_ic_threshold = test_stats_ic['top_threshold']
-            save_ic_auc = test_stats_ic['auc']
-            test_realistic_return = test_stats_ic['realistic_stats']['avg_realistic_return'] if test_stats_ic.get('realistic_stats') else 0.0
+            save_auc_return = test_stats_auc['top_return']
+            save_auc_threshold = test_stats_auc['top_threshold']
+            save_auc = test_stats_auc['auc']
+            test_realistic_return = test_stats_auc['realistic_stats']['avg_realistic_return'] if test_stats_auc.get('realistic_stats') else 0.0
 
         # 测试集窗口太短时结论不可信 —— 这一条必须在流程里，不能只写在文档里。
         # 依据：20 日反转这种固定因子，在 136 天窗口上的 95% 置信区间是 ±1.39%，
@@ -746,7 +731,8 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
             print(f"⚠ 测试集只有 {_test_days} 个预测日（建议 ≥ {DataConfig.MIN_EVAL_DAYS}）。")
             print("  在这个天数上，日均超额的标准误约 ±0.5%，")
             print("  与你要分辨的差异同量级 —— 上面这些数字区分不了「模型好」和「运气好」。")
-            print("  不要拿它决定是否换架构、换标签。改用 IC / ICIR 判断，它们方差小得多。")
+            print("  不要拿它决定是否换架构、换标签。改用验证集 loss 与逐日 AUC 判断，"
+                  "它们的日间波动都小于单期收益。")
             print("!" * 60)
 
         print("=" * 60)
@@ -763,27 +749,27 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
         print(f"✓ 模型(loss)已保存: {os.path.relpath(save_path, DataConfig.OUTPUT_DIR)}")
         print(f"  测试集 Top1%收益: {save_loss_return*100:+.2f}%, AUC: {save_loss_auc:.4f}")
 
-    if best_model_by_ic is not None:
-        save_path_ic = save_model_with_metadata(
-            best_model_by_ic,
-            save_ic_return, save_ic_threshold, save_ic_auc,
-            best_ic_epoch,
-            model_prefix="model_ic",
+    if best_model_by_daily_auc is not None:
+        save_path_auc = save_model_with_metadata(
+            best_model_by_daily_auc,
+            save_auc_return, save_auc_threshold, save_auc,
+            best_daily_auc_epoch,
+            model_prefix="model_auc",
             output_dir=run_dir,
         )
-        print(f"✓ 模型(判别力)已保存: {os.path.relpath(save_path_ic, DataConfig.OUTPUT_DIR)}")
-        print(f"  测试集 Top1%收益: {save_ic_return*100:+.2f}%, AUC: {save_ic_auc:.4f}")
-        print(f"  选模依据：验证集 IC {_fmt_or_na(best_ic, '{:+.4f}')}（第{best_ic_epoch}轮）"
-              f"——不是收益 argmax，避免 winner's curse")
+        print(f"✓ 模型(逐日AUC)已保存: {os.path.relpath(save_path_auc, DataConfig.OUTPUT_DIR)}")
+        print(f"  测试集 Top1%收益: {save_auc_return*100:+.2f}%, AUC: {save_auc:.4f}")
+        print(f"  选模依据：验证集逐日 AUC {_fmt_or_na(best_daily_auc)}"
+              f"（第{best_daily_auc_epoch}轮）——不是收益 argmax，避免 winner's curse")
 
     # 保存每轮收益率到CSV（与模型同住本次 run 目录，产物集中追溯）
     timestamp = datetime.now().strftime("%m%d_%H%M%S")
     returns_csv_path = os.path.join(run_dir, f"epoch_returns_{timestamp}.csv")
 
     # 逐日口径字段与 pooled 并列落盘：事后要能看出「哪个 epoch 是 pooled 虚高」。
-    # 选 epoch 看 daily_auc / ic_mean / icir，不要看 avg_realistic_return。
+    # 选 epoch 看 daily_auc，不要看 avg_realistic_return。
     fieldnames = ['turn', 'top_return', 'daily_return', 'train_loss', 'val_loss',
-                  'auc', 'daily_auc', 'ic_mean', 'icir', 'ic_t', 'daily_precision',
+                  'auc', 'daily_auc', 'daily_precision',
                   'eval_days', 'prec_top10', 'prec_top3', 'prec_top1', 'avg_realistic_return',
                   'visreg', 'embed_z_std', 'embed_grad_norm']
 
@@ -800,9 +786,6 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
                 'val_loss': f"{er['val_loss']:.4f}" if er.get('val_loss') is not None else "",
                 'auc': f"{er['auc']:.4f}" if er.get('auc') is not None else "",
                 'daily_auc': _fmt_or_na(er.get('daily_auc'), '{:.4f}', ''),
-                'ic_mean': _fmt_or_na(er.get('ic_mean'), '{:+.4f}', ''),
-                'icir': _fmt_or_na(er.get('icir'), '{:+.4f}', ''),
-                'ic_t': _fmt_or_na(er.get('ic_t'), '{:+.3f}', ''),
                 'daily_precision': _fmt_or_na(er.get('daily_precision'), '{:.4f}', ''),
                 'eval_days': er.get('eval_days', 0),
                 'prec_top10': f"{er['precision_top10']:.4f}" if er.get('precision_top10') is not None else "",
@@ -842,11 +825,7 @@ def _print_eval_summary(tag, stats):
     print(f"\n  [{tag}] Loss: {_fmt_or_na(stats.get('test_loss'))}, "
           f"AUC(pooled): {_fmt_or_na(stats.get('auc'))}, "
           f"AUC(逐日): {_fmt_or_na(stats.get('daily_auc'))}")
-    print(f"       IC: {_fmt_or_na(stats.get('ic_mean'), '{:+.4f}')}, "
-          f"ICIR: {_fmt_or_na(stats.get('icir'), '{:+.3f}')}, "
-          f"IC的t值: {_fmt_or_na(stats.get('ic_t'), '{:+.2f}')}, "
-          f"统计天数: {stats.get('eval_days', 0)}")
-    print(f"       Top{DataConfig.TOP_K}%收益: {_fmt_or_na(stats.get('top_return'), '{:+.4f}')}, "
+    print(f"       统计天数: {stats.get('eval_days', 0)}, "
           f"日Top{DataConfig.TOP_K}%命中率: {_fmt_or_na(stats.get('daily_precision'), '{:.3f}')}")
     if stats.get('realistic_stats'):
         rs = stats['realistic_stats']

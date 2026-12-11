@@ -374,8 +374,7 @@ _EVAL_FIELDS = (
     ('auc_daily', re.compile(r'AUC\(逐日\):\s*([0-9.n/a]+)')),
 )
 RE_DAILY = re.compile(
-    r'逐日判别力:\s*IC\s*([+-]?[0-9.]+|n/a),\s*ICIR\s*([+-]?[0-9.]+|n/a),\s*'
-    r'IC的t值\s*([+-]?[0-9.]+|n/a),\s*日Top(\d+)%命中率\s*([0-9.]+|n/a)\s*'
+    r'逐日口径:\s*日Top(\d+)%命中率\s*([0-9.]+|n/a)\s*'
     r'\(统计天数\s*(\d+)\)')
 RE_PROG = re.compile(r'训练进度:\s*([0-9.]+)%,\s*Loss:\s*([0-9.]+)')
 RE_TOPRET = re.compile(r'Top(\d+)%收益:\s*([+-]?[0-9.]+)%')
@@ -395,7 +394,7 @@ _GENERIC_SKIP = {
 }          # 带这些符号的行是字典 / 直方图 / 区间，拆出来的不是指标
 _NOISE_LINE = '{}[]'
 # 这些行是"破纪录/改善"的一次性播报，不是每轮都会有的周期指标，
-# 收进来会让曲线出现孤立点（而且其中的 IC/AUC 已由白名单展示）。
+# 收进来会让曲线出现孤立点（而且其中的 AUC 已由白名单展示）。
 _GENERIC_SKIP_LINE = ('新最佳模型', '改善', '每日统计', '已保存')
 
 
@@ -517,11 +516,8 @@ def _parse_uncached(path, tail_lines=60):
             continue
         m = RE_DAILY.search(ln)
         if m:
-            cur['ic'] = _num(m.group(1)) if m.group(1) != 'n/a' else None
-            cur['icir'] = _num(m.group(2)) if m.group(2) != 'n/a' else None
-            cur['ic_t'] = _num(m.group(3)) if m.group(3) != 'n/a' else None
-            cur['topk_hit'] = _num(m.group(5)) if m.group(5) != 'n/a' else None
-            cur['eval_days'] = int(m.group(6))
+            cur['topk_hit'] = _num(m.group(2)) if m.group(2) != 'n/a' else None
+            cur['eval_days'] = int(m.group(3))
             continue
         m = RE_TOPRET.search(ln)
         if m:
@@ -541,10 +537,9 @@ def _parse_uncached(path, tail_lines=60):
 
     if cur is not None:
         out['current'] = cur
-        # 【不能再用 train_loss 非空判定"轮次已完成"】
-        # 那一行只有训练循环里的评估块才会打。评估拆去 _eval_daemon.py 之后
-        # （EVAL_EVERY=0），训练日志里根本没有这行 —— 于是每一轮都被过滤掉，
-        # done_count 恒为 0。表现就是"总进度条永远 0%、进度条跑完也没变化"。
+        # 【不能只用 train_loss 非空判定"轮次已完成"】
+        # 有的日志来自外部评估流程，训练日志里没有评估块（train_loss 为空）；
+        # 若据此过滤，每一轮都会被判未完成、done_count 恒为 0。
         # 训练损失改从"训练进度"行的实时 loss 兜底。
         if cur.get('train_loss') is None and cur.get('progress_loss') is not None:
             cur['train_loss'] = cur['progress_loss']
@@ -557,16 +552,11 @@ def _parse_uncached(path, tail_lines=60):
 
 
 def merge_eval_results(out, results_path):
-    """把 _eval_daemon.py 写出的评估结果合并进 epochs。
+    """把外部评估脚本写出的评估结果（JSONL）合并进 epochs。
 
-    ## 为什么需要这一步
-
-    评估已从训练循环里拆出去（训练每轮只存快照、不评估），所以训练日志里
-    【不再有】训练损失/验证损失/AUC/IC 那些行。这些指标现在由独立的
-    _eval_daemon.py 计算，逐条追加到 eval_results.jsonl。
-
-    监控若只读训练日志，判别力那几条曲线就永远是空的 —— 这正是
-    "页面好多信息不更新"的原因。
+    results_path 指向外部评估流程逐条追加的 eval_results.jsonl；本仓库不包含
+    生产该文件的脚本。外部评估与训练日志并行时，训练日志里可能没有评估块，
+    指标只能从这份 JSONL 补齐。
 
     按 epoch 号合并；同一轮若既有轻量档又有全量档，【全量档优先】。
     """
@@ -608,9 +598,6 @@ def merge_eval_results(out, results_path):
         for dst, src in (('train_loss', 'train_loss'),
                          ('auc_pooled', 'auc'),
                          ('auc_daily', 'daily_auc'),
-                         ('ic', 'ic_mean'),
-                         ('icir', 'icir'),
-                         ('ic_t', 'ic_t'),
                          ('top_return', 'top_return'),
                          ('val_loss', 'test_loss')):
             v = r.get(src)
@@ -632,7 +619,6 @@ def merge_eval_results(out, results_path):
             'train_loss': r.get('train_loss'),
             'val_loss': r.get('test_loss'),
             'auc_pooled': r.get('auc'), 'auc_daily': r.get('daily_auc'),
-            'ic': r.get('ic_mean'), 'icir': r.get('icir'), 'ic_t': r.get('ic_t'),
             'top_return': r.get('top_return'),
             'eval_mode': r.get('mode'), 'eval_n': r.get('n_eval'),
         })
@@ -688,9 +674,6 @@ def load_compare_series(specs):
                         'val_loss': r.get('test_loss'),
                         'auc_pooled': r.get('auc'),
                         'auc_daily': r.get('daily_auc'),
-                        'ic': r.get('ic_mean'),
-                        'icir': r.get('icir'),
-                        'ic_t': r.get('ic_t'),
                         'top_return': r.get('top_return'),
                     }
         except Exception as e:
@@ -869,16 +852,14 @@ HTML = r"""<!DOCTYPE html>
           <td class="k">验证损失</td><td class="v" id="vloss">—</td></tr>
       <tr><td class="k">AUC(pooled)</td><td class="v" id="aucp">—</td>
           <td class="k">AUC(逐日)</td><td class="v" id="aucd">—</td></tr>
-      <tr><td class="k">IC</td><td class="v" id="ic">—</td>
-          <td class="k">ICIR</td><td class="v" id="icir">—</td></tr>
-      <tr><td class="k">IC 的 t 值</td><td class="v" id="ict">—</td>
-          <td class="k">日Top-K 命中率</td><td class="v" id="hit">—</td></tr>
+      <tr><td class="k">日Top-K 命中率</td><td class="v" id="hit">—</td>
+          <td class="k">统计天数</td><td class="v" id="days">—</td></tr>
       <tr><td class="k">Top-K 收益</td><td class="v" id="topret">—</td>
           <td class="k">实战收益率</td><td class="v" id="realret">—</td></tr>
       <tr><td class="k">当前 LR</td><td class="v" id="lr">—</td>
           <td class="k">阶段</td><td class="v" id="note">—</td></tr>
-      <tr><td class="k">统计天数</td><td class="v" id="days">—</td>
-          <td class="k">已评估轮数</td><td class="v" id="nep">—</td></tr>
+      <tr><td class="k">已评估轮数</td><td class="v" id="nep">—</td>
+          <td colspan="2"></td></tr>
     </table>
   </div>
 
@@ -905,7 +886,6 @@ HTML = r"""<!DOCTYPE html>
 <script>
 const $ = id => document.getElementById(id);
 const fmt = (v,n=4) => (v===null||v===undefined||Number.isNaN(v))?'—':Number(v).toFixed(n);
-const sgn = (v,n=4) => (v===null||v===undefined||Number.isNaN(v))?'—':(v>=0?'+':'')+Number(v).toFixed(n);
 
 const METRICS = {
   loss: {name:'损失', series:[
@@ -914,10 +894,6 @@ const METRICS = {
   auc:  {name:'AUC', series:[
       {key:'auc_pooled', name:'AUC(pooled)', color:'#ffb454'},
       {key:'auc_daily',  name:'AUC(逐日)',   color:'#4ea1ff'}], yname:'AUC'},
-  ic:   {name:'判别力', series:[
-      {key:'ic',   name:'IC',   color:'#4ea1ff'},
-      {key:'icir', name:'ICIR', color:'#3ddc97'},
-      {key:'ic_t', name:'IC的t值', color:'#c792ea'}], yname:'值'},
   ret:  {name:'收益', series:[
       {key:'top_return', name:'Top1%收益(%)', color:'#3ddc97'},
       {key:'real_return',name:'实战收益率(%)', color:'#ffb454'}], yname:'%'},
@@ -1332,9 +1308,6 @@ function render(d){
   $('vloss').textContent=fmt(cur.val_loss);
   $('aucp').textContent=fmt(cur.auc_pooled);
   $('aucd').textContent=fmt(cur.auc_daily);
-  $('ic').textContent=sgn(cur.ic);
-  $('icir').textContent=sgn(cur.icir,3);
-  $('ict').textContent=sgn(cur.ic_t,2);
   $('hit').textContent=fmt(cur.topk_hit);
   $('topret').textContent=(cur.top_return!==undefined&&cur.top_return!==null)?((cur.top_return>=0?'+':'')+fmt(cur.top_return,3)+'%'):'—';
   $('realret').textContent=(cur.real_return!==undefined&&cur.real_return!==null)?((cur.real_return>=0?'+':'')+fmt(cur.real_return,2)+'%'):'—';
@@ -1422,7 +1395,7 @@ def _sanitize_json(o):
     （RFC 8259 只认 null/true/false/数字/字符串/数组/对象）。
     Python 自己的 json.loads 容忍它们，所以用 Python 自检时一切正常；
     但浏览器的 JSON.parse 会直接抛
-        SyntaxError: Unexpected token 'N', ..."ic": NaN... is not valid JSON
+        SyntaxError: Unexpected token 'N', ..."val_loss": NaN... is not valid JSON
     页面就此停止刷新（d512 轮遇到的就是这个）。
 
     ⚠ 必须定义在【模块级】，不能塞进 Handler 类里 —— 类体被打断会让
@@ -1513,7 +1486,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 log, steps = self._pick_target()
                 d = parse_log(log)
-                # 评估结果来自独立的 _eval_daemon.py，不在训练日志里
+                # 若外部评估脚本提供了 eval_results.jsonl，合并其指标
                 merge_eval_results(d, self.results_path)
                 # 消融对照：把其它 run 的曲线一并返回，前端叠加显示
                 d['compare'] = getattr(self, '_compare_cache', None) or []
@@ -1578,7 +1551,7 @@ def main():
     ap.add_argument('--steps', default=None,
                     help='固定用这份 step_metrics.csv；不给则按日志时间自动匹配')
     ap.add_argument('--results', default=None,
-                    help='_eval_daemon.py 写出的 eval_results.jsonl 路径')
+                    help='外部评估结果 eval_results.jsonl 的路径')
     args = ap.parse_args()
 
     global STATIC_DIR

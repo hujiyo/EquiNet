@@ -455,65 +455,52 @@ def _generate_label_batch(day1_change, day2_change, day3_change):
 generate_label.batch = _generate_label_batch
 
 # ==================== 用户自定义收益率计算函数 ====================
-def calculate_returns(t1_open, t1_close, t2_open=None, t2_close=None, t3_close=None,
-                      day1_change=None, day2_change=None, day3_change=None):
+# 浮亏止损阈值：T+2 收盘时，以 T+1 开盘买入价计的累计收益 ≤ -该值
+# 就当天收盘退出。判断依据是已经实现的浮亏，不是前两天涨跌幅的强弱——
+# 「前两天走弱」与「最终不在标签内」不是一回事，按走势弱砍会误杀先弱后强的样本。
+STOP_LOSS_FLOAT_LOSS = 0.05
+
+
+def calculate_returns(t1_open, t1_close, t2_close=None, t3_close=None):
     """
     此函数定义如何计算投资收益率，用于评估模型表现。
-    支持 1～3 天的可用数据，t2_open/t2_close/t3_close 为可选参数。
+    支持 1～3 天的可用数据，t2_close/t3_close 为可选参数。
 
     ========== 核心概念区分 ==========
     【涨跌幅】vs【收益率】：
     - 涨跌幅：基准是前一日收盘价，用于判断股票走势强弱
     - 收益率：基准是买入价（T+1开盘价），用于计算投资回报
 
-    ========== 智能止损策略 ==========
-    模型预测的是"未来3天满足5条规则的强势信号"，如果走势严重偏离预期，应提前止损：
-
-    1. Day1 ≤ -3%  → 第二天开盘止损（大跌，开盘立刻跑）
-    2. Day1+Day2 < -2% → 第二天收盘止损（累计亏2%，收盘走人）
-    3. Day1,Day2 都 < 1% → 第二天收盘止损（都不符合预期，收盘走人；释放资金用于第2天买入其他股票）
+    ========== 浮亏止损 ==========
+    持有到 T+2 收盘时，以 T+1 开盘买入价计的累计收益 ≤ -STOP_LOSS_FLOAT_LOSS
+    （默认 -5%）→ T+2 收盘卖出；否则持有到 T+3 收盘。
+    止损只在 T+2 收盘执行，不存在第二天开盘卖出的路径。
 
     ========== 收益率计算公式 ==========
     买入价 = t1_open
 
-    - 第二天开盘卖: (t2_open - t1_open) / t1_open
     - 第二天收盘卖: (t2_close - t1_open) / t1_open = Day1 + Day2
     - 第三天收盘卖: (t3_close - t1_open) / t1_open = Day1 + Day2 + Day3
 
     Args:
         t1_open: T+1 开盘价（买入价），不能为零
         t1_close: T+1 收盘价（必填）
-        t2_open: T+2 开盘价（可选，用于第二天开盘止损）
         t2_close: T+2 收盘价（可选）
         t3_close: T+3 收盘价（可选）
-        day1_change: Day1 涨跌幅（必填，用于止损判断）
-        day2_change: Day2 涨跌幅（可选）
-        day3_change: Day3 涨跌幅（可选）
 
     Returns:
         tuple: (cumulative_return, daily_returns)
             - cumulative_return: 累计收益率（考虑止损，调用方应优先使用此值）
             - daily_returns: 逐日盯市收益（收盘口径、同以 t1_open 为分母），
-              触发止损时长度可能小于3；执行价格与收盘价的差异只体现在
-              cumulative_return 里，不写进这里，避免把"卖出价"当成某一天的盯市价
+              长度取决于可用数据与止损：无 Day2 数据时为 1，触发止损或只有
+              Day2 时为 2，持有满三天时为 3。止损也在收盘执行，结算价与
+              盯市收盘价是同一个价格，不存在额外的执行价差
     """
     # Day1 收益率（日内）
     day1_return = (t1_close - t1_open) / t1_open
     daily_returns = [day1_return]
 
-    # ========== 止损判断 ==========
-
-    # 止损条件1: Day1 大跌（≤ -3%）→ 第二天开盘止损
-    if day1_change is not None and day1_change <= -0.03:
-        if t2_open is not None:
-            # 第二天开盘卖: 收益 = (t2_open - t1_open) / t1_open
-            # daily_returns 仍只记 T+1 收盘的盯市值；执行价差在 cumulative_return
-            actual_return = (t2_open - t1_open) / t1_open
-            return actual_return, daily_returns
-        # 如果没有 t2_open，用 Day1 收益作为近似
-        return day1_return, daily_returns
-
-    # 如果没有 Day2 数据，直接返回
+    # 没有 Day2 数据，无法判断 T+2 收盘浮亏，按已走完的 Day1 收盘返回
     if t2_close is None:
         return day1_return, daily_returns
 
@@ -521,90 +508,66 @@ def calculate_returns(t1_open, t1_close, t2_open=None, t2_close=None, t3_close=N
     day2_return = (t2_close - t1_close) / t1_open
     daily_returns.append(day2_return)
 
-    # ========== 第二天收盘止损判断 ==========
+    # 浮亏止损：T+2 收盘时以买入价计的累计收益 ≤ -阈值 → 当天收盘退出
+    two_day_return = day1_return + day2_return
+    if two_day_return <= -STOP_LOSS_FLOAT_LOSS:
+        return two_day_return, daily_returns
 
-    # 止损条件2: Day1+Day2 < -2% → 第二天收盘止损
-    if day1_change is not None and day2_change is not None:
-        if day1_change + day2_change < -0.02:
-            cumulative_return = day1_return + day2_return
-            return cumulative_return, daily_returns
-
-    # 止损条件3: Day1,Day2 都 < 1% → 第二天收盘止损
-    if day1_change is not None and day2_change is not None:
-        if day1_change < 0.01 and day2_change < 0.01:
-            cumulative_return = day1_return + day2_return
-            return cumulative_return, daily_returns
-
-    # 如果没有 Day3 数据，返回前两天收益
+    # 没有触发止损，但没有 Day3 数据 → 返回前两天收益
     if t3_close is None:
-        cumulative_return = day1_return + day2_return
-        return cumulative_return, daily_returns
+        return two_day_return, daily_returns
 
     # 没有触发止损，持有满3天
     day3_return = (t3_close - t2_close) / t1_open
     daily_returns.append(day3_return)
-    cumulative_return = day1_return + day2_return + day3_return
+    cumulative_return = two_day_return + day3_return
     return cumulative_return, daily_returns
 
 
-def _calculate_returns_batch(t1_open, t1_close, t2_open, t2_close, t3_close,
-                             day1_change, day2_change, available_days):
+def _calculate_returns_batch(t1_open, t1_close, t2_close, t3_close, available_days):
     """
     calculate_returns 的向量化版本（逐位等价）
 
     与标量版的参数对应关系：
     - 标量版对 Day2/Day3 缺失传 None；此处传全量数组（无效位置为越界
       clip 出的垃圾值），由 available_days >= 2 / >= 3 掩码承担 None 语义，
-      垃圾车道先安全化（置 1/0）再统一运算，杜绝垃圾值影响结果
-    - day3_change 标量版未使用，此处同样不需要
-    - day1_change 由调用方保证恒为数组（与标量调用点一致：从不为 None）
+      垃圾车道先安全化（置 0）再统一运算，杜绝垃圾值影响结果
+    - t1_open 由调用方保证恒为数组
 
     Returns:
         (cumulative [N] float64, daily [N,3] float64 右侧以 0 填充, n_days [N] int)
         daily/n_days 组合还原出与标量版相同的变长逐日收益列表
     """
-    day1_change = np.asarray(day1_change)
-    day2_change = np.asarray(day2_change)
-    n = len(day1_change)
+    n = len(t1_open)
     has2 = available_days >= 2
     has3 = available_days >= 3
 
-    # 无效车道安全化：除法分母置 1、分子置 0，结果被掩码丢弃，仅避免
-    # 垃圾值产生 inf/NaN 告警（errstate 双保险）
+    # 无效车道安全化：除法分子置 0，结果被掩码丢弃，仅避免垃圾值产生
+    # inf/NaN 告警（errstate 双保险）
     with np.errstate(divide='ignore', invalid='ignore'):
-        safe_t1_open = np.where(has2, t1_open, 1.0)
-        safe_t2_open = np.where(has2, t2_open, 1.0)
         safe_t2_close = np.where(has2, t2_close, 0.0)
         safe_t3_close = np.where(has3, t3_close, 0.0)
 
         day1_return = (t1_close - t1_open) / t1_open
-        ret_stop1 = (safe_t2_open - t1_open) / safe_t1_open   # 止损1: 第二天开盘卖
-        day2_return = (safe_t2_close - t1_close) / safe_t1_open
-        day3_return = (safe_t3_close - safe_t2_close) / safe_t1_open
-
-        # 止损条件（标量版的 None 判断 → 掩码化）：
-        # day1_change 恒非 None；止损2/3 仅 has2（day2_change 非 None）时判断
-        stop1 = day1_change <= -0.03
-        stop1_exec = stop1 & has2                 # 止损1 且有 Day2 开盘 → 第二天开盘卖
-        m2 = has2 & ~stop1                        # 走到 Day2 的车道
-        stop2 = m2 & (day1_change + day2_change < -0.02)
-        stop3 = m2 & (day1_change < 0.01) & (day2_change < 0.01)
-        stop23 = stop2 | stop3                    # 第二天收盘止损（收益= d1+d2）
-        full3 = m2 & ~stop23 & has3               # 持有满 3 天
-        till2 = m2 & ~stop23 & ~has3              # 只有两天数据（收益= d1+d2）
-        ret2_lanes = stop23 | till2               # 两天收益车道（均 ⊂ m2）
+        day2_return = (safe_t2_close - t1_close) / t1_open
+        day3_return = (safe_t3_close - safe_t2_close) / t1_open
 
         two_day = day1_return + day2_return
         three_day = two_day + day3_return
 
+        # 浮亏止损：仅 has2 且两日累计 ≤ -阈值 的车道在 T+2 收盘退出
+        stop = has2 & (two_day <= -STOP_LOSS_FLOAT_LOSS)
+        full3 = has2 & ~stop & has3                # 持有满 3 天
+        till2 = has2 & ~stop & ~has3               # 只有两天数据（收益= d1+d2）
+        ret2_lanes = stop | till2                  # 两天收益车道（均 ⊂ has2）
+
         cumulative = day1_return.copy()
-        cumulative[stop1_exec] = ret_stop1[stop1_exec]
         cumulative[ret2_lanes] = two_day[ret2_lanes]
         cumulative[full3] = three_day[full3]
 
         daily = np.zeros((n, 3), dtype=np.float64)
-        daily[:, 0] = day1_return                    # 盯市口径：止损1 也不写成执行价
-        daily[m2, 1] = day2_return[m2]
+        daily[:, 0] = day1_return
+        daily[has2, 1] = day2_return[has2]
         daily[full3, 2] = day3_return[full3]
 
         n_days = np.ones(n, dtype=np.int64)

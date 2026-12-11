@@ -109,10 +109,9 @@ def load_test_samples(test_stock_info, feature_normalizer, max_samples=300):
 
                 label = generate_label(day1_change, day2_change, day3_change)
 
-                t2_o = data[start_idx + context_len + 1, 0] if start_idx + context_len + 1 < data_length else None
                 t2_c = closes[start_idx + context_len + 1] if start_idx + context_len + 1 < data_length else None
                 t3_c = closes[start_idx + context_len + 2] if start_idx + context_len + 2 < data_length else None
-                cumulative_return, _ = calculate_returns(t1_open, t1_close, t2_o, t2_c, t3_c)
+                cumulative_return, _ = calculate_returns(t1_open, t1_close, t2_c, t3_c)
             else:
                 label = 0
                 cumulative_return = 0.0

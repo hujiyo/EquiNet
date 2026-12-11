@@ -1977,9 +1977,7 @@ def _vectorized_process_stock(stock_info, stock_idx, context_length, future_days
         if returns_batch is not None:
             cum, daily_mat, daily_lens = returns_batch(
                 t1_open=future_data[:, 0, 0], t1_close=f_closes[:, 0],
-                t2_open=future_data[:, 1, 0], t2_close=f_closes[:, 1],
-                t3_close=f_closes[:, 2],
-                day1_change=day1_change, day2_change=day2_change,
+                t2_close=f_closes[:, 1], t3_close=f_closes[:, 2],
                 available_days=available_days)
             returns_arr = cum.astype(np.float32)
             if return_daily_returns:
@@ -1989,18 +1987,11 @@ def _vectorized_process_stock(stock_info, stock_idx, context_length, future_days
             returns_arr = np.zeros(Nv, dtype=np.float32)
             daily_returns_list = [None] * Nv
             for i in range(Nv):
-                t1_open = future_data[i, 0, 0]
-                t1_close = f_closes[i, 0]
-                t2_open = future_data[i, 1, 0] if available_days[i] >= 2 else None
                 t2_close = f_closes[i, 1] if available_days[i] >= 2 else None
                 t3_close = f_closes[i, 2] if available_days[i] >= 3 else None
                 cum_ret, dr = returns_fn(
-                    t1_open=t1_open, t1_close=t1_close,
-                    t2_open=t2_open, t2_close=t2_close,
-                    t3_close=t3_close,
-                    day1_change=day1_change[i],
-                    day2_change=day2_change[i] if available_days[i] >= 2 else None,
-                    day3_change=day3_change[i] if available_days[i] >= 3 else None,
+                    t1_open=future_data[i, 0, 0], t1_close=f_closes[i, 0],
+                    t2_close=t2_close, t3_close=t3_close,
                 )
                 returns_arr[i] = cum_ret
                 daily_returns_list[i] = dr

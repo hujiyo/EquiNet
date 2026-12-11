@@ -786,13 +786,13 @@ def calculate_portfolio_simulation(all_preds, all_cumulative_returns, all_daily_
     - 最大并发持仓：MAX_HOLDINGS（独立于 MAX_SELECT_PER_DAY）
     - 每日最大买入：MAX_BUY_PER_DAY（0=不限制，填满空位）
 
-    卖出时机（从 daily_returns 长度推导）：
-    - len=1: Day1大跌止损 → 次日开盘卖出
-    - len=2: 累计亏损/弱势止损 → 次日收盘卖出
+    卖出时机（从 daily_returns 长度推导，长度只能是 2 或 3）：
+    - len=2: 浮亏止损（T+2 收盘浮亏 ≤ -阈值）或未来数据不足三天 → 第2天收盘卖出
     - len=3: 正常持有满3天 → 第3天收盘卖出
 
     日终净值按收盘价逐日盯市：daily_returns 的三段收益同以 t1_open 为分母，
-    前 k 段之和就是持仓到第 k 天收盘的累计收益；卖出日的执行价差在卖出时进现金。
+    前 k 段之和就是持仓到第 k 天收盘的累计收益；所有卖出都在收盘执行，结算价
+    与盯市收盘价是同一个价格，不存在额外的执行价差。
     """
     # 同 calculate_realistic_return：list 会在按天循环里被反复重转成数组
     all_day_indices = np.asarray(all_day_indices)
@@ -845,28 +845,27 @@ def calculate_portfolio_simulation(all_preds, all_cumulative_returns, all_daily_
         for idx in daily_selections.get(day, []):
             dr = all_daily_returns[idx]
             dr_len = len(dr) if dr is not None else 0
+            if dr_len not in (2, 3):
+                # 评估集要求完整未来窗口（available_days == 3），daily_returns
+                # 只可能是 2（止损/只有两天）或 3；其它长度说明上游数据流坏了，
+                # 不能默默按某条卖出路径结算。
+                raise ValueError(
+                    f'模拟收到长度 {dr_len} 的 daily_returns（样本 {idx}），'
+                    f'正常只可能是 2 或 3')
             buy_day = day + 1
-            if dr_len <= 1:
-                sell_day = buy_day + 1
-                sell_type = 'open'
-            elif dr_len == 2:
-                sell_day = buy_day + 1
-                sell_type = 'close'
-            else:
-                sell_day = buy_day + 2
-                sell_type = 'close'
-            
+            sell_day = buy_day + 1 if dr_len == 2 else buy_day + 2
+
             all_trade_info.append({
                 'sample_idx': idx,
                 'predict_day': day,
                 'buy_day': buy_day,
                 'sell_day': sell_day,
-                'sell_type': sell_type,
                 'return': all_cumulative_returns[idx],
-                # 逐日盯市路径（收盘口径、同以 t1_open 为分母）的前缀和；卖出价差只体现在 return。
+                # 逐日盯市路径（收盘口径、同以 t1_open 为分母）的前缀和，卖出日
+                # 的结算收益与最后一段盯市收益是同一个数。
                 # 存前缀和而不是原始 daily：盯市取第 k 天用 daily_cum[k-1]，
                 # 持有天数与路径长度一旦对不上会直接 IndexError，而不是切出个短序列静默少算。
-                'daily_cum': np.cumsum(dr) if dr_len > 0 else np.empty(0),
+                'daily_cum': np.cumsum(dr),
             })
     
     if not all_trade_info:
@@ -910,11 +909,10 @@ def calculate_portfolio_simulation(all_preds, all_cumulative_returns, all_daily_
     total_sell_count = 0
     
     for current_day in range(min_event_day, max_event_day + 1):
-        day_open_sells = 0
-        day_close_sells = 0
+        day_sells = 0
 
         # === Phase 1: 资金到账 ===
-        # 昨日所有卖出（开盘+收盘）的资金今日可用
+        # 昨日卖出的资金今日可用
         cash += pending_cash
         pending_cash = 0.0
 
@@ -923,7 +921,7 @@ def calculate_portfolio_simulation(all_preds, all_cumulative_returns, all_daily_
         # 所以买入时只能用昨日已到账的资金，且卖出释放的仓位在买入时还不可用
         predict_day = current_day - 1
         recommendations = recommendation_map.get(predict_day, [])
-        
+
         available_slots = max_holdings - len(holdings)
         max_buy = min(available_slots, max_buy_per_day)
         actual_buys = 0
@@ -932,7 +930,7 @@ def calculate_portfolio_simulation(all_preds, all_cumulative_returns, all_daily_
         if max_buy > 0 and len(recommendations) > 0 and cash > 1e-10:
             buy_count = min(max_buy, len(recommendations))
             amount_per_stock = cash / buy_count
-            
+
             for i in range(buy_count):
                 t = recommendations[i]
                 holdings.append({
@@ -941,46 +939,30 @@ def calculate_portfolio_simulation(all_preds, all_cumulative_returns, all_daily_
                     'daily_cum': t['daily_cum'],
                     'buy_day': current_day,
                     'sell_day': t['sell_day'],
-                    'sell_type': t['sell_type'],
                 })
                 invested_today += amount_per_stock
                 actual_buys += 1
                 total_buy_count += 1
             cash -= invested_today
 
-        # === Phase 3: 开盘卖出 ===
-        # 止损卖出，资金次日可用
-        open_sell_released = 0.0
-        remaining = []
-        for h in holdings:
-            if h['sell_day'] == current_day and h['sell_type'] == 'open':
-                released = h['amount'] * (1.0 + h['return'])
-                open_sell_released += released
-                day_open_sells += 1
-                total_sell_count += 1
-            else:
-                remaining.append(h)
-        holdings = remaining
-        pending_cash += open_sell_released
-
-        # === Phase 4: 收盘卖出 ===
+        # === Phase 3: 收盘卖出 ===
+        # 所有卖出都在收盘执行（止损与正常到期），资金次日可用
         close_sell_released = 0.0
         remaining = []
         for h in holdings:
-            if h['sell_day'] == current_day and h['sell_type'] == 'close':
-                released = h['amount'] * (1.0 + h['return'])
-                close_sell_released += released
-                day_close_sells += 1
+            if h['sell_day'] == current_day:
+                close_sell_released += h['amount'] * (1.0 + h['return'])
+                day_sells += 1
                 total_sell_count += 1
             else:
                 remaining.append(h)
         holdings = remaining
         pending_cash += close_sell_released
 
-        # === Phase 5: 日终快照 ===
+        # === Phase 4: 日终快照 ===
         # 盯市：一笔持仓在买入后的第 k 个交易日（买入日 k=1），价值 = amount×(1+前 k 个收盘收益之和)。
         # daily_cum 是这三段收盘收益（同以 t1_open 为分母）的前缀和，直接取第 k 项；
-        # 卖出日的执行价差在卖出时进现金，不参与日终盯市。
+        # 卖出都在收盘结算，结算价即当日盯市收盘价。
         holdings_value = sum(
             h['amount'] * (1.0 + float(h['daily_cum'][current_day - h['buy_day']]))
             for h in holdings)
@@ -992,15 +974,14 @@ def calculate_portfolio_simulation(all_preds, all_cumulative_returns, all_daily_
             'cash': cash + pending_cash,
             'holdings_count': len(holdings),
             'buy_count': actual_buys,
-            'sell_count': day_open_sells + day_close_sells,
+            'sell_count': day_sells,
             'invested': invested_today,
         })
-        
+
         daily_trades.append({
             'day': current_day,
             'buys': actual_buys,
-            'open_sells': day_open_sells,
-            'close_sells': day_close_sells,
+            'sells': day_sells,
             'portfolio_value': portfolio_value,
             'cash_ratio': (cash + pending_cash) / portfolio_value if portfolio_value > 0 else 0,
             'holdings_count': len(holdings),

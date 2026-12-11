@@ -840,7 +840,7 @@ def run_evaluation(model, test_stock_info, device, feature_normalizer=None,
                 d = dt[i]
                 cash_pct = d['cash_ratio'] * 100
                 pv = d['portfolio_value']
-                print(f"│  Day{d['day']:>4}: 买{d['buys']} 卖{d['open_sells']+d['close_sells']} "
+                print(f"│  Day{d['day']:>4}: 买{d['buys']} 卖{d['sells']} "
                       f"资金={pv:.4f} (现金{cash_pct:.0f}%)")
                 last_shown = i
             print(f"│")

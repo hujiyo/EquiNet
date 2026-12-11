@@ -40,9 +40,9 @@ Phase 0 —— 可信评估协议
 - `True`（当前）：Day1 = (T+1 收盘 − T+1 开盘) / T+1 开盘，只反映当天日内涨幅；
 - `False`：Day1 = (T+1 收盘 − T 收盘) / T 收盘，含 T+1 开盘的隔夜跳空。
 
-Day2/Day3 恒为收盘→收盘。止损口径（`ret3_stop`）用的是同一个 Day1，因为
-`config.calculate_returns` 在训练侧收到的 day1_change 也是这一口径；若这里换成
-收盘→收盘，同一个「标签」在协议与训练里就不是同一个东西了。
+Day2/Day3 恒为收盘→收盘。标签的 Day1 由上述口径单独决定；止损口径
+（`ret3_stop`）按累计浮亏判断，只看 T+1 开盘买入到 T+2 收盘的收益，
+不再与标签共用 Day1 涨跌幅。
 
 ## 成本
 
@@ -79,6 +79,7 @@ sys.path.insert(0, PROJECT_ROOT)
 # 本文件不再自己 import 数据包 —— 否则就出现了第二个知道外部路径的地方。
 from config import (  # noqa: E402
     DataConfig, pool_join_sql, CURRENT_POOL, pool_scope_label, generate_label,
+    STOP_LOSS_FLOAT_LOSS,
 )
 
 
@@ -115,7 +116,7 @@ class Panel:
 
     day[date] 里每个数组长度相同，第 j 项是同一只股票。
     ret3       : 无止损口径，T+1 开盘买入、T+3 收盘卖出的收益
-    ret3_stop  : 现行止损口径（config.calculate_returns 的三条规则）
+    ret3_stop  : 现行止损口径（T+2 收盘浮亏 ≤ -阈值则当天收盘退出）
     tradable   : T+1 开盘未涨停（买得进）
     """
 
@@ -215,31 +216,27 @@ def load_panel(begin=DEFAULT_BEGIN, end=None, db_path=None, pool=None,
         c0 = cl[i]
         o1 = op[i + 1]
         c1 = cl[i + 1]
-        o2 = op[i + 2]
         c2 = cl[i + 2]
         c3 = cl[i + 3]
 
         safe_o1 = np.where(o1 != 0, o1, np.nan)
         ret3 = (c3 - o1) / safe_o1
 
-        # 现行止损口径，逐条对齐 config.calculate_returns
-        # day1 与训练侧 DataConfig.LABEL_DAY1_USE_OPEN 同口径：
-        #   True  → (close[t+1]-open[t+1])/open[t+1]，只含日内涨幅
-        #   False → (close[t+1]-close[t])/close[t]，含隔夜跳空
-        # 标签与止损规则都用它（训练侧把同一个 day1_change 同时喂给 generate_label
-        # 与 calculate_returns），两处若用不同基准，同一条"标签"就不是同一个东西。
+        # 现行止损口径，逐条对齐 config.calculate_returns：
+        # T+2 收盘时以 T+1 开盘买入价计的累计收益 ≤ -STOP_LOSS_FLOAT_LOSS
+        # → 当天收盘退出，收益就是 (c2-o1)/o1；否则持到 T+3 收盘。
+        # 两日收益写成与训练侧同式的 (c1-o1)/o1 + (c2-c1)/o1（而非先约分后的
+        # (c2-o1)/o1）：实数上恒等，浮点上才与 calculate_returns 的判定逐位一致。
+        # day1 仍按 DataConfig.LABEL_DAY1_USE_OPEN 的口径计算，供标签使用；
+        # 浮亏止损本身只看累计收益，不看涨跌幅强弱。
         if DataConfig.LABEL_DAY1_USE_OPEN:
             d1 = (c1 - o1) / safe_o1
         else:
             d1 = (c1 - c0) / np.where(c0 != 0, c0, np.nan)
         d2 = (c2 - c1) / np.where(c1 != 0, c1, np.nan)
-        ret_stop = ret3.copy()
-        m1 = d1 <= -0.03                                        # 规则1：次日开盘止损
-        ret_stop = np.where(m1, (o2 - o1) / safe_o1, ret_stop)
-        m23 = (~m1) & (
-            ((d1 + d2) < -0.02) | ((d1 < 0.01) & (d2 < 0.01))
-        )                                                       # 规则2/3：次日收盘止损
-        ret_stop = np.where(m23, (c2 - o1) / safe_o1, ret_stop)
+        two_day_ret = (c1 - o1) / safe_o1 + (c2 - c1) / safe_o1
+        ret_stop = np.where(two_day_ret <= -STOP_LOSS_FLOAT_LOSS,
+                            two_day_ret, ret3)
 
         open_gap = (o1 - c0) / np.where(c0 != 0, c0, np.nan)
         tradable = open_gap < OPEN_LIMIT
@@ -271,7 +268,6 @@ def load_panel(begin=DEFAULT_BEGIN, end=None, db_path=None, pool=None,
             day[d]['ret3'].append(ret3[j])
             day[d]['ret3_stop'].append(ret_stop[j])
             day[d]['label'].append(label[j])
-            day[d]['day1'].append(d1[j])
             for w in PAST_WINDOWS:
                 day[d][f'past{w}'].append(past[w][j])
 
@@ -631,9 +627,9 @@ def _fmt_ym(m):
 def report_dual(panel, scores, label, top_n, n_mc=200):
     """同一打分器跑两种收益口径，把「止损规则贡献」单独量化出来。
 
-    存在感很低但很重要：现行 calculate_returns 的三条止损规则与正样本标签
-    的条件高度重合（规则 2/3 也要求 day1、day2 > 1%），等于止损在替模型做
-    择时筛选。不把它分离出来，那部分收益会被误记在模型头上。
+    存在感很低但很重要：止损规则会改变一部分持仓的离场时机，由此产生的收益
+    差异如果不单独量化，就会被误记在模型头上。现行规则是浮亏止损（T+2 收盘
+    浮亏 ≤ -阈值则当天收盘退出）。
     """
     r_no = evaluate(panel, scores, top_n=top_n, n_mc=n_mc, label=label,
                     use_stop_returns=False)

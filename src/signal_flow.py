@@ -2,15 +2,14 @@
 信号流诊断 - 各路线 std
 
 手动展开前向传播，记录每条路线的 std。不做分析。
+层栈多遍执行时按“有效层号 = 遍号 × 层数 + 层号”逐次展开，遍与遍之间只传递隐状态。
 """
 
 import os
 import torch
-import torch.nn as nn
-import numpy as np
 from collections import OrderedDict
 
-from config import ModelConfig, DataConfig, DeviceConfig, LossConfig
+from config import ModelConfig, DataConfig, DeviceConfig
 from data import (
     load_and_preprocess_data,
     create_fixed_evaluation_dataset,
@@ -32,26 +31,52 @@ def _std(x):
 
 
 def _register_gradient_hooks(model):
+    """在 embed_proj、各层 Attn/FFN 归一化、head_norm 上挂反向钩子。
+
+    层栈多遍执行时同一模块一次前向被调用 num_loops 次，full_backward_hook 对
+    每次调用各触发一次；反向按前向的逆序执行，因此某模块第 k 次触发对应前向
+    里的第 num_loops-1-k 遍。有效层号（遍号 × 层数 + 层号）与前向表同一口径，
+    labels 按反向触发顺序排列，越界会直接 IndexError 而不是静默错位。
+    """
     hooks = []
     grad_stats = OrderedDict()
+    num_layers = len(model.layers)
+    num_loops = model.num_loops
 
-    def _make_hook(name):
+    def _effective_name(pass_idx, layer_idx, sublayer):
+        return f"L{pass_idx * num_layers + layer_idx + 1}.{sublayer}"
+
+    def _make_hook(labels):
+        state = {"calls": 0}
+
         def hook(module, grad_input, grad_output):
+            name = labels[state["calls"]]
+            state["calls"] += 1
             if grad_output[0] is None:
                 return
             grad_stats[name] = _std(grad_output[0])
+
         return hook
 
-    targets = OrderedDict()
-    targets["embed_proj"] = model.embed_proj
-    for i, layer in enumerate(model.layers):
-        targets[f"L{i+1}.attn_norm"] = layer.attn_norm
-        targets[f"L{i+1}.ffn_norm"] = layer.ffn_norm
-    targets["head_norm"] = model.head_norm
+    # 先按前向顺序占位，打印顺序即前向顺序
+    grad_stats["embed_proj"] = None
+    for pass_idx in range(num_loops):
+        for i in range(num_layers):
+            for sublayer in ("attn_norm", "ffn_norm"):
+                grad_stats[_effective_name(pass_idx, i, sublayer)] = None
+    grad_stats["head_norm"] = None
 
-    for name, module in targets.items():
-        h = module.register_full_backward_hook(_make_hook(name))
-        hooks.append(h)
+    targets = [(model.embed_proj, ["embed_proj"])]
+    for i, layer in enumerate(model.layers):
+        reversed_passes = range(num_loops - 1, -1, -1)
+        targets.append((layer.attn_norm,
+                        [_effective_name(p, i, "attn_norm") for p in reversed_passes]))
+        targets.append((layer.ffn_norm,
+                        [_effective_name(p, i, "ffn_norm") for p in reversed_passes]))
+    targets.append((model.head_norm, ["head_norm"]))
+
+    for module, labels in targets:
+        hooks.append(module.register_full_backward_hook(_make_hook(labels)))
 
     return hooks, grad_stats
 
@@ -78,22 +103,34 @@ def _print_forward_flow(model, eval_inputs, device):
         # Transformer layers (Post-Norm: sublayer → +residual → norm)
         # Post-Norm 每层输出经 LayerNorm，std 恒≈1，无诊断价值
         # 只记录归一化前各子层的信号强度
+        # 层栈多遍执行时同一层被调用多次，按“有效层号 = 遍号 × 层数 + 层号”逐次记录，
+        # 否则第二遍起只能覆盖写同一个层号。
+        num_layers = len(model.layers)
+        num_loops = model.num_loops
         rows = []
-        for i, layer in enumerate(model.layers):
-            entry = _std(x)
-            attn_out = layer.attn(x, attn_mask=None)
-            attn = _std(attn_out)
-            x = layer.attn_norm(x + attn_out)
-            ffn_gated = torch.nn.functional.silu(layer.ffn_w1(x)) * layer.ffn_w3(x)
-            ffn_out = layer.ffn_dropout(layer.ffn_w2(ffn_gated))
-            ffn = _std(ffn_out)
-            x = layer.ffn_norm(x + ffn_out)
-            rows.append((i + 1, entry, attn, ffn))
+        for pass_idx in range(num_loops):
+            for i, layer in enumerate(model.layers):
+                entry = _std(x)
+                attn_out = layer.attn(x, attn_mask=None)
+                attn = _std(attn_out)
+                x = layer.attn_norm(x + attn_out)
+                ffn_gated = torch.nn.functional.silu(layer.ffn_w1(x)) * layer.ffn_w3(x)
+                ffn_out = layer.ffn_dropout(layer.ffn_w2(ffn_gated))
+                ffn = _std(ffn_out)
+                x = layer.ffn_norm(x + ffn_out)
+                rows.append((pass_idx, i, entry, attn, ffn))
 
         print()
         print(f"       {'res_in':>7}  {'attn':>7}  {'ffn':>7}")
         print(f"  {'─' * 36}")
-        for (li, entry, attn, ffn) in rows:
+        current_pass = None
+        for (pass_idx, layer_idx, entry, attn, ffn) in rows:
+            if num_loops > 1 and pass_idx != current_pass:
+                if current_pass is not None:
+                    print(f"  {'─' * 36}")
+                print(f"  ── 第 {pass_idx + 1} 遍 ──")
+                current_pass = pass_idx
+            li = pass_idx * num_layers + layer_idx + 1
             print(f"  L{li:<3} {_s2(entry)}  {_s2(attn)}  {_s2(ffn)}")
 
         # Head
@@ -112,12 +149,14 @@ def _print_gradient_flow(grad_stats):
     print("\n梯度流 std")
     print("─" * 40)
     for name, std_val in grad_stats.items():
+        if std_val is None:
+            continue
         print(f"  {name:<18} {_s2(std_val)}")
     print("─" * 40)
 
 
 def _print_weight_stats(model):
-    """打印各层权重 std。"""
+    """打印各层权重 std（多遍共享同一套权重，按实际层打印一次）。"""
     print("\n权重 std")
     print("─" * 45)
     print(f"  embed_proj        {_s2(model.embed_proj.weight.std().item())}")
@@ -183,7 +222,9 @@ def main():
         nhead = ModelConfig.NHEAD
         num_layers = ModelConfig.NUM_LAYERS
 
-    print(f"架构: {num_layers}层 x {nhead}头")
+    num_loops = model.num_loops
+    print(f"架构: {num_layers}层 x {nhead}头, {num_loops} 遍"
+          f"（有效层 {num_layers * num_loops} 次层计算，权重共享）")
 
     # 目录即模型：归一化器只认所选模型所在 run 目录归档的副本，缺失即报错。
     feature_normalizer, _ = load_feature_normalizer(run_dir)

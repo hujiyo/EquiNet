@@ -173,10 +173,12 @@ def load_model(model_path, device):
         metadata     = {'model_arch': model_arch, 'train_params': train_params, 'eval_stats': eval_stats}
         model = create_model(model_arch=model_arch)
     else:
-        # 旧格式：裸 state_dict，使用当前 config.py 参数
+        # 旧格式：裸 state_dict，使用当前 config.py 参数。
+        # 裸 state_dict 不含架构元数据，语义上固定为 1 遍；显式固定 num_loops=1，
+        # 避免在 NUM_LOOPS>1 的配置下把裸权重静默按多遍重建。
         state_dict = raw
         metadata   = None
-        model = create_model()
+        model = create_model(num_loops=1)
 
     model.load_state_dict(state_dict)
     model = model.to(device)
@@ -1223,6 +1225,7 @@ def main():
         print(f"  │  架构: "
               f"d_model={arch.get('d_model','?')}  "
               f"layers={arch.get('num_layers','?')}  "
+              f"loops={arch.get('num_loops','?')}  "
               f"heads={arch.get('nhead','?')}  "
               f"ctx={arch.get('context_length','?')}")
         print(f"  │  训练: lr={tp.get('learning_rate','?')}  "

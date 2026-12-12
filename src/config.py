@@ -212,9 +212,8 @@ class ModelConfig:
     FFN_EXPAND_RATIO = 4             # FFN 隐藏层扩展比例（hidden_dim = d_model * FFN_EXPAND_RATIO）
     NHEAD = 4                        # 注意力头数
     NUM_LAYERS = 4                   # Transformer 层数
-    # 2026-09-27：6 → 4。理由不是「更深更好」，而是相反 ——
-    # 本任务真正的独立观测只有约 2000~7000 个交易日（相邻样本 context 重叠 44/45），
-    # 6 层约 170 万参数相对这个样本量偏大。先做容量缩减实验，再谈加深。
+    NUM_LOOPS = 1                    # 层栈循环遍数：1=单遍前向；n=同一叠层共享权重过 n 遍
+
     OUTPUT_DIM = 1                   # 输出维度（上涨概率，0-1 之间）
 
     # 注意力机制参数
@@ -620,6 +619,7 @@ def print_config_summary():
     print(f"  模型维度: {ModelConfig.D_MODEL}")
     print(f"  注意力头数: {ModelConfig.NHEAD}")
     print(f"  层数: {ModelConfig.NUM_LAYERS}")
+    print(f"  循环遍数: {ModelConfig.NUM_LOOPS}（有效层计算 {ModelConfig.NUM_LAYERS * ModelConfig.NUM_LOOPS} 次）")
     print(f"  输出维度: {ModelConfig.OUTPUT_DIM}")
     print(f"  序列长度: {DataConfig.CONTEXT_LENGTH}")
 

@@ -1050,7 +1050,7 @@ def save_config_snapshot(run_dir, label=None, seed=None, extra=None):
 
 def save_model_with_metadata(model_state_dict, top_return, top_threshold, auc,
                              epoch, model_prefix="model", extra_info="",
-                             output_dir=DataConfig.OUTPUT_DIR):
+                             output_dir=DataConfig.OUTPUT_DIR, *, num_loops):
     """
     通用的模型保存函数，带详细元数据
 
@@ -1064,6 +1064,8 @@ def save_model_with_metadata(model_state_dict, top_return, top_threshold, auc,
         output_dir: 保存目录。典型用法传 train.py 的 run 目录
                     （create_run_dir 创建的 out/<日期戳>/），让每次训练
                     run 的产物集中在一个目录里。
+        num_loops: 模型实际的层栈循环遍数，由训练侧传 `model.num_loops`。
+                   该值是评估重建模型的唯一依据，不从 config 另取一份。
     """
     from config import ModelConfig, TrainingConfig, LossConfig
     os.makedirs(output_dir, exist_ok=True)
@@ -1086,6 +1088,7 @@ def save_model_with_metadata(model_state_dict, top_return, top_threshold, auc,
             'ffn_expand_ratio': ModelConfig.FFN_EXPAND_RATIO,
             'nhead':            ModelConfig.NHEAD,
             'num_layers':       ModelConfig.NUM_LAYERS,
+            'num_loops':        int(num_loops),
             'output_dim':       ModelConfig.OUTPUT_DIM,
             'dropout_rate':     ModelConfig.DROPOUT_RATE,
             'attention_dropout':ModelConfig.ATTENTION_DROPOUT,

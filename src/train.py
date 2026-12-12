@@ -745,6 +745,7 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
             best_loss_epoch,
             model_prefix="model_loss",
             output_dir=run_dir,
+            num_loops=model.num_loops,
         )
         print(f"✓ 模型(loss)已保存: {os.path.relpath(save_path, DataConfig.OUTPUT_DIR)}")
         print(f"  测试集 Top1%收益: {save_loss_return*100:+.2f}%, AUC: {save_loss_auc:.4f}")
@@ -756,6 +757,7 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
             best_daily_auc_epoch,
             model_prefix="model_auc",
             output_dir=run_dir,
+            num_loops=model.num_loops,
         )
         print(f"✓ 模型(逐日AUC)已保存: {os.path.relpath(save_path_auc, DataConfig.OUTPUT_DIR)}")
         print(f"  测试集 Top1%收益: {save_auc_return*100:+.2f}%, AUC: {save_auc:.4f}")

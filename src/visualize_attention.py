@@ -3,6 +3,7 @@ EquiNet交互式注意力可视化工具
 
 上半部分: 45天K线图 (OHLC蜡烛图 + 成交量)
 下半部分: 注意力热力图 (逐层自注意力均值 / Pooling聚合注意力 / Attention Rollout)
+层栈多遍执行时按一次前向里的真实顺序展开全部有效层，行标签为“P遍.L层”。
 交互操作: Space=下一个  Backspace=上一个  L=切换层/头  Q=退出
 
 用法: python src/visualize_attention.py
@@ -154,17 +155,18 @@ def extract_attention_data(attn_weights):
     从模型输出的注意力权重中提取可视化数据。
 
     模型返回: [self_attn_0, ..., self_attn_{N-1}, pool_attn]
-      - self_attn: (1, nhead, 45, 45) — 各层自注意力
+      - self_attn: (1, nhead, 45, 45) — 一次前向里的逐次层计算（层栈多遍时
+        长度为层数 × 遍数，同一层在各遍中按前向顺序各出现一次）
       - pool_attn:  (1, nhead, 1, 45) — 聚合层交叉注意力
 
     Returns:
-        self_attn_per_layer: (num_layers, nhead, 45) — 各层各头每个位置平均接收到的注意力
+        self_attn_per_layer: (有效层数, nhead, 45) — 各次层计算各头每个位置平均接收到的注意力
         pool_attn: (nhead, 45) — 聚合层对各天的注意力权重（等价于原[CLS]注意力）
     """
-    num_layers = len(attn_weights) - 1
+    num_effective_layers = len(attn_weights) - 1
 
     per_layer = []
-    for i in range(num_layers):
+    for i in range(num_effective_layers):
         # (1, nhead, 45, 45) → mean over query positions → (nhead, 45)
         mean_received = attn_weights[i][0].mean(dim=1).numpy()
         per_layer.append(mean_received)
@@ -180,17 +182,19 @@ def compute_attention_rollout(attn_weights):
     计算 Attention Rollout (Abnar & Zuidema 2020)。
 
     在自注意力层中累积信息流（考虑残差连接），最后与聚合层注意力结合。
-    聚合层的 learnable query 等价于 [CLS] 的角色，其注意力代表最终预测对各天的依赖。
+    层栈多遍时按一次前向里的真实顺序遍历全部有效层（同一套权重被应用多遍），
+    与模型实际的信息流一致。聚合层的 learnable query 等价于 [CLS] 的角色，
+    其注意力代表最终预测对各天的依赖。
 
     Returns:
         rollout: (45,) — 各天对最终预测的综合注意力贡献
     """
-    num_layers = len(attn_weights) - 1
+    num_effective_layers = len(attn_weights) - 1
     seq_len = attn_weights[0].shape[-1]  # 45
 
     result = np.eye(seq_len, dtype=np.float32)
 
-    for i in range(num_layers):
+    for i in range(num_effective_layers):
         # 平均所有头: (45, 45)
         attn = attn_weights[i][0].mean(dim=0).numpy()
         # 加入残差连接贡献
@@ -221,12 +225,18 @@ ATTN_CMAP = LinearSegmentedColormap.from_list(
 
 
 class AttentionVisualizer:
-    """交互式注意力可视化器。"""
-    def __init__(self, samples, predictions, all_attentions, num_layers, nhead):
+    """交互式注意力可视化器。
+
+    行序按一次前向里的真实执行顺序：第 1 遍 L1..L{num_layers}，第 2 遍 L1..L{num_layers}……
+    层栈多遍时同一层在各遍中重复出现，行标签按“遍.层”标注。
+    """
+    def __init__(self, samples, predictions, all_attentions, num_layers, num_loops, nhead):
         self.samples = samples
         self.predictions = predictions
         self.all_attentions = all_attentions
         self.num_layers = num_layers
+        self.num_loops = num_loops
+        self.effective_layers = num_layers * num_loops
         self.nhead = nhead
         self.current_idx = 0
         self.total = len(samples)
@@ -469,27 +479,40 @@ class AttentionVisualizer:
         ax.set_yticks([])
         ax.set_xticks([])
 
+    def _effective_layer_label(self, eff_idx):
+        """有效层号 → 行标签；多遍时标出遍号与共享层号。"""
+        if self.num_loops == 1:
+            return f'Layer {eff_idx + 1}'
+        pass_idx, layer_idx = divmod(eff_idx, self.num_layers)
+        return f'P{pass_idx + 1}.L{layer_idx + 1}'
+
+    def _effective_layer_head_label(self, eff_idx, head_idx):
+        if self.num_loops == 1:
+            return f'L{eff_idx + 1}H{head_idx + 1}'
+        pass_idx, layer_idx = divmod(eff_idx, self.num_layers)
+        return f'P{pass_idx + 1}L{layer_idx + 1}H{head_idx + 1}'
+
     def _draw_heatmap(self, self_attn_per_layer, pool_attn, rollout):
         """绘制注意力热力图。"""
         ax = self.ax_heatmap
 
         if self.mode == 'per_layer':
-            # 每层平均所有头 + Pooling行 + Rollout行
-            layer_avg = self_attn_per_layer.mean(axis=1)  # (num_layers, 45)
+            # 每次有效层计算平均所有头 + Pooling行 + Rollout行
+            layer_avg = self_attn_per_layer.mean(axis=1)  # (有效层数, 45)
             pool_row = pool_attn.mean(axis=0)[np.newaxis, :]  # (1, 45)
             rollout_row = rollout[np.newaxis, :]
             heatmap_data = np.vstack([layer_avg, pool_row, rollout_row])
 
-            row_labels = ([f'Layer {i+1}' for i in range(self.num_layers)]
+            row_labels = ([self._effective_layer_label(i) for i in range(self.effective_layers)]
                           + ['Pooling', 'Rollout'])
         else:
-            # 逐层逐头展开 + Pooling逐头 + Rollout行
+            # 逐次层计算逐头展开 + Pooling逐头 + Rollout行
             rows = []
             row_labels = []
-            for l in range(self.num_layers):
+            for l in range(self.effective_layers):
                 for h in range(self.nhead):
                     rows.append(self_attn_per_layer[l, h])
-                    row_labels.append(f'L{l+1}H{h+1}')
+                    row_labels.append(self._effective_layer_head_label(l, h))
             for h in range(self.nhead):
                 rows.append(pool_attn[h])
                 row_labels.append(f'PH{h+1}')
@@ -521,8 +544,17 @@ class AttentionVisualizer:
         ax.set_xticks(tick_positions)
         ax.set_xticklabels(tick_labels, fontsize=8)
 
+        # 分隔线: 遍与遍之间（仅多遍模型）
+        if self.num_loops > 1:
+            rows_per_pass = (self.num_layers if self.mode == 'per_layer'
+                             else self.num_layers * self.nhead)
+            for pass_idx in range(1, self.num_loops):
+                ax.axhline(y=pass_idx * rows_per_pass - 0.5, color='#333355',
+                           linewidth=0.5, linestyle=(0, (2, 2)))
+
         # 分隔线: 自注意力与聚合层之间
-        sep_idx = self.num_layers - 1 if self.mode == 'per_layer' else self.num_layers * self.nhead - 1
+        sep_idx = (self.effective_layers - 1 if self.mode == 'per_layer'
+                   else self.effective_layers * self.nhead - 1)
         ax.axhline(y=sep_idx + 0.5, color='#444466', linewidth=0.6, linestyle=':')
         # 分隔线: 聚合层与Rollout之间
         ax.axhline(y=len(row_labels) - 1.5, color='#555555', linewidth=0.8, linestyle='--')
@@ -560,10 +592,13 @@ def main():
     arch = metadata.get('model_arch', {}) if metadata else {}
     nhead = arch.get('nhead', ModelConfig.NHEAD)
     num_layers = arch.get('num_layers', ModelConfig.NUM_LAYERS)
+    num_loops = model.num_loops
 
     total_params = sum(p.numel() for p in model.parameters())
     print(f"  参数量: {total_params:,}")
-    print(f"  层数: {num_layers}  头数: {nhead}")
+    print(f"  层数: {num_layers}  头数: {nhead}  遍数: {num_loops}")
+    if num_loops > 1:
+        print(f"  有效层计算: {num_layers * num_loops} 次（同一套权重按前向顺序重复执行）")
 
     # 加载归一化器：只认所选模型所在 run 目录归档的副本，缺失即报错（不回退全局文件）
     feature_normalizer, _ = load_feature_normalizer(run_dir)
@@ -593,7 +628,8 @@ def main():
     # 启动可视化
     print(f"\n可视化窗口启动...")
 
-    viz = AttentionVisualizer(samples, predictions, all_attentions, num_layers, nhead)
+    viz = AttentionVisualizer(samples, predictions, all_attentions,
+                              num_layers, num_loops, nhead)
     viz.show()
 
 

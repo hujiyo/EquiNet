@@ -164,6 +164,7 @@ class SnapshotRecorder:
                 'd_model': model.embed_proj.out_features,
                 'nhead': model.layers[0].attn.nhead,
                 'num_layers': len(model.layers),
+                'num_loops': model.num_loops,
                 'output_dim': model.output_projection.out_features,
                 'context_length': DataConfig.CONTEXT_LENGTH,
             },

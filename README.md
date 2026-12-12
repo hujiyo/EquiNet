@@ -113,6 +113,10 @@ python src/run.py
 
 主训练为**单阶段端到端**：FFN-Embedding 与 Transformer 主干一起优化，不加载预训练权重、不冻结。每个训练 step 额外从训练池独立采样一批单日 K 线（默认 4096 条），只过 Embedding 计算 VISReg（尺度/形状/中心化），作为表征分布的几何正则加在任务 BCE 上。Embedding 使用独立参数组，学习率为主干的 `EMBED_LR_RATIO`（默认 0.2）倍。相关开关在 `config.py:RegularizationConfig`。
 
+### 层栈循环
+
+`config.py:ModelConfig.NUM_LOOPS` 控制同一叠 Transformer 层的执行遍数：1 为单遍前向；n 为共享权重执行 n 遍，参数量与单遍完全相同。遍与遍之间只传递隐状态（不重新注入位置编码或输入），只有最后一遍的结果进入池化与输出头。checkpoint 的 `model_arch` 记录 `num_loops`，评估按该字段重建模型。
+
 ### 学习率调度
 
 学习率按**优化步**（每个 batch 更新一次）推进，分两段：

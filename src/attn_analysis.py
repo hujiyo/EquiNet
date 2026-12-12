@@ -18,6 +18,9 @@
 实验三 · 位置编码:
   将可学习位置编码清零，测量 AUC 和 Loss 变化，验证模型是否真正利用了时序信息。
 
+层栈多遍执行时同一层共享一套权重，逐头/整层屏蔽作用于该权重，
+因此同时作用于这一层/头的全部遍；不存在只屏蔽某一遍的操作。
+
 模型选择方式与 run.py 保持一致。
 """
 
@@ -299,13 +302,17 @@ def main():
         num_layers = ModelConfig.NUM_LAYERS
         d_model = ModelConfig.D_MODEL
 
+    num_loops = model.num_loops
     head_dim = d_model // nhead
     total_transformer_heads = num_layers * nhead
     total_pooling_heads = nhead
 
     print(f"  架构: {num_layers} 层 × {nhead} 头 = {total_transformer_heads} 自注意力头")
+    print(f"  循环遍数: {num_loops}（每个头在前向中执行 {num_loops} 次，权重共享）")
     print(f"  AttentionPooling: {total_pooling_heads} 头")
     print(f"  总计: {total_transformer_heads + total_pooling_heads} 个注意力头")
+    if num_loops > 1:
+        print(f"  屏蔽实验作用于共享权重，覆盖该层/头的全部 {num_loops} 遍")
 
     # 目录即模型：归一化器只认所选模型所在 run 目录归档的副本，缺失即报错。
     feature_normalizer, _ = load_feature_normalizer(run_dir)

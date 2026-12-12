@@ -12,6 +12,7 @@ EquiNet 模型定义文件
 """
 
 import math
+import numbers
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -236,10 +237,20 @@ class StockTransformer(nn.Module):
       纯 MLP 结构，3层网络无需残差连接即可充分学习非线性特征交互。
     - Transformer 层：标准 Attention + FFN 结构，专注于跨时间模式识别
     - Embedding 与主干端到端联合训练，不冻结、不依赖预训练权重
+    - Looped Transformer：同一叠层按 NUM_LOOPS 重复执行（权重共享、参数量不变）；
+      1 遍即单遍前向，n 遍时只有最后一遍的结果进入池化与输出头。
+      遍与遍之间只传递隐状态，不重新注入位置编码或输入。
     """
     def __init__(self, input_dim, d_model, nhead, num_layers, output_dim, seq_len,
-                 embed_expand_ratio=2):
+                 embed_expand_ratio=2, num_loops=1):
         super(StockTransformer, self).__init__()
+
+        if isinstance(num_loops, bool) or not isinstance(num_loops, numbers.Integral):
+            raise TypeError(f"num_loops 必须为整数，收到 {type(num_loops).__name__}: {num_loops!r}")
+        num_loops = int(num_loops)
+        if num_loops < 1:
+            raise ValueError(f"num_loops 必须 >= 1，收到 {num_loops}")
+        self.num_loops = num_loops
 
         # FFN-Embedding：MLP（非线性特征交互）
         # Linear(input_dim→d_model): 维度扩展
@@ -285,12 +296,16 @@ class StockTransformer(nn.Module):
         x = self.dropout(x)
 
         attn_weights = [] if return_attn else None
-        for layer in self.layers:
-            if return_attn:
-                x, w = layer(x, return_attn=True)
-                attn_weights.append(w)
-            else:
-                x = layer(x)
+        # 循环遍数由 NUM_LOOPS 控制：1 遍即单遍前向；n 遍时同一叠层共享权重
+        # 重复执行，遍与遍之间只传递隐状态，最后一遍的结果进入读出端。
+        # 多遍时 return_attn 的列表长度是 num_layers × num_loops。
+        for _ in range(self.num_loops):
+            for layer in self.layers:
+                if return_attn:
+                    x, w = layer(x, return_attn=True)
+                    attn_weights.append(w)
+                else:
+                    x = layer(x)
 
         if return_attn:
             aggregated, pool_w = self.attention_pooling(x, return_attn=True)
@@ -333,7 +348,7 @@ def calibrate_embedding_scale(model) -> None:
 def create_model(input_dim=None, d_model=ModelConfig.D_MODEL,
                  nhead=ModelConfig.NHEAD, num_layers=ModelConfig.NUM_LAYERS,
                  output_dim=ModelConfig.OUTPUT_DIM, seq_len=DataConfig.CONTEXT_LENGTH,
-                 model_arch=None):
+                 num_loops=ModelConfig.NUM_LOOPS, model_arch=None):
     """
     Args:
         参数均为可选，不提供时用 ModelConfig 里的默认值。
@@ -356,6 +371,10 @@ def create_model(input_dim=None, d_model=ModelConfig.D_MODEL,
         num_layers = model_arch.get('num_layers', num_layers)
         output_dim = model_arch.get('output_dim', output_dim)
         seq_len    = model_arch.get('context_length', seq_len)
+        # 缺少 num_loops 键的 checkpoint 语义上是 1 遍。该键是评估重建模型的唯一依据，
+        # 不能回退到当前 ModelConfig.NUM_LOOPS：参数量与 state_dict 形状完全相同，
+        # 回退会让模型静默按错误的遍数重建。
+        num_loops  = model_arch.get('num_loops', 1)
 
     model = StockTransformer(
         input_dim=input_dim,
@@ -364,6 +383,7 @@ def create_model(input_dim=None, d_model=ModelConfig.D_MODEL,
         num_layers=num_layers,
         output_dim=output_dim,
         seq_len=seq_len,
+        num_loops=num_loops,
     )
 
     # 输出层初始化：bias 对齐损失函数的中性先验
@@ -386,6 +406,7 @@ def create_model(input_dim=None, d_model=ModelConfig.D_MODEL,
     print(f"Embedding维度: {d_model}")
     print(f"注意力头数: {nhead}")
     print(f"Transformer层数: {num_layers}")
+    print(f"循环遍数: {num_loops}（有效层计算 {num_layers * num_loops} 次）")
     print(f"总参数量: {total_params:,}")
     print(f"可训练参数: {trainable_params:,}")
     print(f"{'='*50}\n")

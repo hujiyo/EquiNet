@@ -377,7 +377,9 @@ RE_DAILY = re.compile(
     r'逐日口径:\s*日Top(\d+)%命中率\s*([0-9.]+|n/a)\s*'
     r'\(统计天数\s*(\d+)\)')
 RE_PROG = re.compile(r'训练进度:\s*([0-9.]+)%,\s*Loss:\s*([0-9.]+)')
-RE_TOPRET = re.compile(r'Top(\d+)%收益:\s*([+-]?[0-9.]+)%')
+RE_TOPRET = re.compile(r'(?<!日)Top(\d+)%收益:\s*([+-]?[0-9.]+)%')
+# 日Top-K 收益与 pooled 口径同一行打印，必须单独认；它才是可交易口径。
+RE_DAILY_TOPRET = re.compile(r'日Top(\d+)%收益:\s*([+-]?[0-9.]+)%')
 RE_REAL = re.compile(r'平均实战收益率:\s*([+-]?[0-9.]+)%')
 RE_NEWBEST = re.compile(r'新最佳模型（(.*?)）')
 RE_BASELINE = re.compile(r'基线档案:\s*(.+)$')
@@ -522,6 +524,10 @@ def _parse_uncached(path, tail_lines=60):
         m = RE_TOPRET.search(ln)
         if m:
             cur['top_return'] = _num(m.group(2))
+            # 同一行后半段还有日Top-K收益（逐日选样本的可交易口径），一起收进来
+            dm = RE_DAILY_TOPRET.search(ln)
+            if dm:
+                cur['daily_return'] = _num(dm.group(2))
             continue
         m = RE_REAL.search(ln)
         if m:
@@ -859,7 +865,7 @@ HTML = r"""<!DOCTYPE html>
       <tr><td class="k">当前 LR</td><td class="v" id="lr">—</td>
           <td class="k">阶段</td><td class="v" id="note">—</td></tr>
       <tr><td class="k">已评估轮数</td><td class="v" id="nep">—</td>
-          <td colspan="2"></td></tr>
+          <td class="k">日Top-K 收益</td><td class="v" id="dayret">—</td></tr>
     </table>
   </div>
 
@@ -895,8 +901,9 @@ const METRICS = {
       {key:'auc_pooled', name:'AUC(pooled)', color:'#ffb454'},
       {key:'auc_daily',  name:'AUC(逐日)',   color:'#4ea1ff'}], yname:'AUC'},
   ret:  {name:'收益', series:[
-      {key:'top_return', name:'Top1%收益(%)', color:'#3ddc97'},
-      {key:'real_return',name:'实战收益率(%)', color:'#ffb454'}], yname:'%'},
+      {key:'top_return',  name:'Top1%收益(%)', color:'#3ddc97'},
+      {key:'daily_return',name:'日Top1%收益(%)', color:'#4ea1ff'},
+      {key:'real_return', name:'实战收益率(%)', color:'#ffb454'}], yname:'%'},
   lr:   {name:'学习率', series:[
       {key:'lr', name:'LR', color:'#3ddc97'}], yname:'LR', log:true},
   // 注意：这里【没有】「资源」组。
@@ -1310,6 +1317,7 @@ function render(d){
   $('aucd').textContent=fmt(cur.auc_daily);
   $('hit').textContent=fmt(cur.topk_hit);
   $('topret').textContent=(cur.top_return!==undefined&&cur.top_return!==null)?((cur.top_return>=0?'+':'')+fmt(cur.top_return,3)+'%'):'—';
+  $('dayret').textContent=(cur.daily_return!==undefined&&cur.daily_return!==null)?((cur.daily_return>=0?'+':'')+fmt(cur.daily_return,3)+'%'):'—';
   $('realret').textContent=(cur.real_return!==undefined&&cur.real_return!==null)?((cur.real_return>=0?'+':'')+fmt(cur.real_return,2)+'%'):'—';
   $('lr').textContent=(cur.lr!==undefined&&cur.lr!==null)?cur.lr.toExponential(3):'—';
   $('note').textContent=cur.note||'—';

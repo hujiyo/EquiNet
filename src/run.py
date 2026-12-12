@@ -134,10 +134,10 @@ def parse_model_filename(filename):
 def list_available_models(output_dir=DataConfig.OUTPUT_DIR):
     """列出所有 run 目录下的 .pth 模型文件
 
-    目录即模型：每次训练 run 独占 out/<日期戳>/，模型与产物都住在里面。
+    目录即模型：每次训练 run 独占 out/<label>/，模型与产物都住在里面。
     只扫一层子目录（<run>/xxx.pth）。
 
-    返回相对 output_dir 的路径（如 2026-08-30_193045/model_loss_xxx.pth），
+    返回相对 output_dir 的路径（如 baseline/model_loss_xxx.pth），
     选择/加载逻辑按相对路径处理。
     """
     if not os.path.exists(output_dir):

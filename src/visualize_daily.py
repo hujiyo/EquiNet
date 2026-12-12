@@ -171,7 +171,7 @@ def find_latest_json(directory=DEFAULT_OUTPUT_DIR):
     """在 directory 的各 run 目录下找最新的 daily_stats_*.json。
 
     目录即模型：daily_stats 只会出现在 run 目录
-    （out/<label>/seed<N>/<日期戳>/）里，递归扫描即可。
+    （out/<label>/）里，递归扫描即可。
     """
     files = glob.glob(os.path.join(directory, '**', 'daily_stats_*.json'), recursive=True)
     if not files:

@@ -1062,7 +1062,7 @@ def save_model_with_metadata(model_state_dict, top_return, top_threshold, auc,
 
     Args:
         output_dir: 保存目录。典型用法传 train.py 的 run 目录
-                    （create_run_dir 创建的 out/<日期戳>/），让每次训练
+                    （create_run_dir 创建的 out/<label>/），让每次训练
                     run 的产物集中在一个目录里。
         num_loops: 模型实际的层栈循环遍数，由训练侧传 `model.num_loops`。
                    该值是评估重建模型的唯一依据，不从 config 另取一份。

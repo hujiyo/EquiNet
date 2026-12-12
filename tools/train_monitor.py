@@ -704,6 +704,71 @@ def load_compare_series(specs):
     return out
 
 
+# ---- 页面勾选的历史运行：按日志现场解析，不需要重启服务 ----
+#
+# 与 --compare（外部评估 JSONL）不同，这里的对照对象就是 train_logs/ 下的训练
+# 日志本身，字段与主图完全同名，所以能直接叠加。缓存按 (路径, mtime, 大小)：
+# 已结束的日志 mtime 不再变，重复请求零成本；正在跑的对照日志每次追加都会失效，
+# 与主日志的刷新代价同阶。
+
+_CMP_LOG_CACHE = {}
+
+
+def _compare_points(path):
+    st = os.stat(path)
+    key = (os.path.realpath(path), st.st_mtime_ns, st.st_size)
+    pts = _CMP_LOG_CACHE.get(key)
+    if pts is not None:
+        return pts
+    d = _parse_uncached(path)
+    pts = [{
+        'epoch': e.get('epoch'),
+        'lr': e.get('lr'),
+        'train_loss': e.get('train_loss'),
+        'val_loss': e.get('val_loss'),
+        'auc_pooled': e.get('auc_pooled'),
+        'auc_daily': e.get('auc_daily'),
+        'top_return': e.get('top_return'),
+        'daily_return': e.get('daily_return'),
+        'real_return': e.get('real_return'),
+        # 「其它指标」也要能对照：这些键是日志里自动识别的，同样逐轮带上
+        'extras': e.get('extras') or {},
+    } for e in d.get('epochs', []) if e.get('epoch') is not None]
+    if len(_CMP_LOG_CACHE) > 16:
+        _CMP_LOG_CACHE.clear()
+    _CMP_LOG_CACHE[key] = pts
+    return pts
+
+
+def compare_label(name):
+    """图例标签：训练标签 + 启动时刻。同名标签跑过多次也能区分。"""
+    stem = os.path.splitext(os.path.basename(name))[0]
+    m = re.search(r'^(.*?)_(\d{8})_(\d{6})$', stem)
+    if not m:
+        return stem
+    return f'{m.group(1)}·{m.group(2)[4:]} {m.group(3)[:4]}'
+
+
+def load_compare_logs(names, runs_dir):
+    """把页面勾选的运行日志解析成对照曲线数据。
+
+    names 来自请求参数 cmp，只能是 runs_dir 下的文件名：不做任意路径读取。
+    解析不出任何轮次的日志（还没开始训练、或不是训练日志）直接跳过，不画空线。
+    """
+    out = []
+    for name in names or []:
+        base = os.path.basename(name)
+        if not RE_LOG_STAMP.search(base):
+            continue
+        path = os.path.join(runs_dir, base)
+        if not os.path.isfile(path) or not looks_like_training_log(path):
+            continue
+        pts = _compare_points(path)
+        if pts:
+            out.append({'label': compare_label(base), 'points': pts})
+    return out
+
+
 def steps_from_log(epochs, max_points=1500):
     """用日志里的『训练进度: x%, Loss: y』行重建逐步损失序列。
 
@@ -751,6 +816,17 @@ HTML = r"""<!DOCTYPE html>
  .meta{color:var(--dim);font-size:12px}
  .sel{background:var(--panel2);color:var(--fg);border:1px solid var(--line);
       border-radius:5px;font:inherit;font-size:12px;padding:2px 6px;max-width:340px}
+ .cmpbox{position:relative;display:inline-block}
+ .cmppanel{display:none;position:absolute;top:calc(100% + 5px);left:0;z-index:60;
+      min-width:300px;max-height:340px;overflow:auto;background:var(--panel2);
+      border:1px solid var(--line);border-radius:8px;padding:8px 10px;
+      box-shadow:0 10px 28px rgba(0,0,0,.45)}
+ .cmpbox.open .cmppanel{display:block}
+ .cmplist label{display:block;padding:2px 0;font-size:12px;cursor:pointer;white-space:nowrap}
+ .cmplist input{margin-right:6px;vertical-align:middle}
+ .cmptools{display:flex;gap:8px;align-items:center;margin-top:6px;
+      border-top:1px solid var(--line);padding-top:6px}
+ .cmphint{color:var(--dim);font-size:11px}
  .wrap{padding:12px 18px 40px;display:grid;gap:12px;
        grid-template-columns:repeat(auto-fit,minmax(340px,1fr))}
  .card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
@@ -794,6 +870,19 @@ HTML = r"""<!DOCTYPE html>
   <span class="meta" id="conn">连接中…</span>
   <span class="meta" id="clock"></span>
   <select id="runsel" class="sel" title="选择要看的运行；自动 = 跟随最新/current_run.txt"></select>
+  <div class="cmpbox" id="cmpbox">
+    <button class="btn" id="cmpbtn" title="勾选其它运行，把它们的同名曲线以虚线叠加到图上">对照…</button>
+    <div class="cmppanel">
+      <div class="cmptools" style="margin:0 0 6px;border:0;padding:0">
+        <span class="cmphint">勾选后以虚线叠加到当前运行的曲线上</span>
+      </div>
+      <div class="cmplist" id="cmplist"></div>
+      <div class="cmptools">
+        <button class="btn" onclick="cmpClear()">清空</button>
+        <span class="cmphint" id="cmphint">未选择</span>
+      </div>
+    </div>
+  </div>
   <span class="meta" id="logpath"></span>
 </header>
 <div id="jserr" style="display:none;margin:8px 18px;padding:8px 12px;border:1px solid #ff6b6b;
@@ -848,7 +937,8 @@ HTML = r"""<!DOCTYPE html>
     <div id="extrachart" style="width:100%;height:300px"></div>
     <table id="extratbl" style="margin-top:8px"></table>
     <div class="hint">评估块里任何「名称: 数值」的打印都会自动收进来（最多 12 个），
-      训练侧新增指标不需要改监控；按钮切换看哪一个，图例仍可点击隐藏。</div>
+      训练侧新增指标不需要改监控；按钮切换看哪一个，图例仍可点击隐藏。
+      勾选顶部「对照…」的运行后，这些指标也会以虚线叠加（只叠加两边都有的同名指标）。</div>
   </div>
 
   <div class="card">
@@ -914,7 +1004,7 @@ let curMetric = 'loss';
 const charts = {};
 const views = {};
 const STATE = {epochs:[], res:[], compare:[], run:null, runs:[],
-               extraRows:[], extraPick:null};
+               cmpSel:[], extraRows:[], extraPick:null};
 // 资源图用的固定配置（它不在指标切换器里，是独立的一张图）
 const RES_METRIC = {name:'资源', res:true, series:[
     {key:'cpu_pct',  name:'CPU%',      color:'#4ea1ff'},
@@ -1182,6 +1272,55 @@ function renderRuns(d){
   sel.onchange=()=>{ STATE.run = sel.value==='__auto__' ? null : sel.value; tick(); };
 }
 
+// 对照运行：勾选 train_logs/ 下的历史运行，服务端现场解析后以虚线叠加。
+// 选择只存在于页面内存，刷新页面即清空 —— 避免"以为在对照 A，其实在对照 B"。
+function updateCmpBtn(){
+  const b=$('cmpbtn'); if(!b) return;
+  b.textContent = STATE.cmpSel.length ? ('对照 '+STATE.cmpSel.length) : '对照…';
+  b.classList.toggle('on', STATE.cmpSel.length>0);
+}
+
+function renderCmp(d){
+  const list=$('cmplist'); if(!list) return;
+  const cur=d.run_basename||'';
+  const runs=(d.runs||[]).filter(r=>r.name!==cur);
+  const sig=runs.map(r=>r.name).join('|');
+  if(list.__sig!==sig){
+    list.__sig=sig;
+    list.innerHTML = runs.length ? runs.map(r=>{
+      const label=r.name.replace(/\.log$/,'');
+      const on=STATE.cmpSel.indexOf(r.name)>=0?' checked':'';
+      return `<label><input type="checkbox" value="${r.name}"${on}> `+
+             `${label} · ${fmtClock(r.mtime)}</label>`;
+    }).join('') : '<span class="cmphint">没有其它可对照的运行</span>';
+    list.querySelectorAll('input').forEach(inp=>{
+      inp.onchange=()=>{
+        if(inp.checked){
+          if(STATE.cmpSel.indexOf(inp.value)<0) STATE.cmpSel.push(inp.value);
+        }else{
+          STATE.cmpSel = STATE.cmpSel.filter(n=>n!==inp.value);
+        }
+        updateCmpBtn();
+        $('cmphint').textContent = STATE.cmpSel.length
+          ? ('已选 '+STATE.cmpSel.length+' 个运行') : '未选择';
+        tick();
+      };
+    });
+  }
+  updateCmpBtn();
+  $('cmphint').textContent = STATE.cmpSel.length
+    ? ('已选 '+STATE.cmpSel.length+' 个运行') : '未选择';
+}
+
+function cmpClear(){
+  STATE.cmpSel=[];
+  const list=$('cmplist');
+  if(list) list.querySelectorAll('input').forEach(i=>{ i.checked=false; });
+  updateCmpBtn();
+  $('cmphint').textContent='未选择';
+  tick();
+}
+
 const EXTRA_MAX = 12;
 
 // 自动识别的指标：后端把评估块里「名称: 数值」都收进 epoch.extras，
@@ -1195,15 +1334,30 @@ function extraKeysOf(epochs){
   return seen.slice(0, EXTRA_MAX);
 }
 
-function extraRowsOf(epochs){
-  return extraKeysOf(epochs).map(k=>{
-    const pts=[];
-    for(const e of epochs){
+// 对照运行里可能出现当前日志没有的指标（训练侧打印项改过名/增减过）。
+// 按钮按并集生成，否则这些指标即使勾了对照也看不到 —— 它们的数据是有的。
+function extraKeysUnion(epochs, compares){
+  const seen=extraKeysOf(epochs);
+  for(const c of (compares||[])){
+    for(const e of (c.points||[])){
       const x=e.extras||{};
-      if(x[k]!==undefined && x[k]!==null) pts.push([e.epoch, x[k]]);
+      for(const k in x){ if(seen.indexOf(k)<0) seen.push(k); }
     }
-    return {k, pts};
-  });
+  }
+  return seen.slice(0, EXTRA_MAX);
+}
+
+function extraPtsOf(epochs, k){
+  const pts=[];
+  for(const e of epochs){
+    const x=e.extras||{};
+    if(x[k]!==undefined && x[k]!==null) pts.push([e.epoch, x[k]]);
+  }
+  return pts;
+}
+
+function extraRowsOf(epochs, keys){
+  return (keys||extraKeysOf(epochs)).map(k=>({k, pts:extraPtsOf(epochs, k)}));
 }
 
 function buildExtraButtons(){
@@ -1227,6 +1381,23 @@ function updateExtraChart(){
   if(!row){ return; }
   if(!charts['extrachart']) charts['extrachart']=echarts.init(el,null,{renderer:'canvas'});
   const c=charts['extrachart'];
+  // 主运行实线 + 对照运行虚线；对照用独立配色，避免多条对照都是同一种绿。
+  const CMP_COLORS=['#c792ea','#4ea1ff','#ffb454','#ff6b6b','#3ddc97'];
+  const series=[{name:row.k, type:'line', showSymbol:true, symbolSize:5, connectNulls:true,
+      lineStyle:{width:1.8, color:'#3ddc97'}, itemStyle:{color:'#3ddc97'}, data:row.pts}];
+  (STATE.compare||[]).forEach((cmp,i)=>{
+    const pts=[];
+    for(const e of (cmp.points||[])){
+      const x=e.extras||{};
+      if(x[row.k]!==undefined && x[row.k]!==null) pts.push([e.epoch, x[row.k]]);
+    }
+    if(!pts.length) return;   // 该运行没有这个指标（老日志/指标改名）就不画
+    const col=CMP_COLORS[i%CMP_COLORS.length];
+    series.push({name:row.k+'·'+cmp.label, type:'line', showSymbol:false,
+      symbol:'circle', symbolSize:4, sampling:'lttb', connectNulls:true,
+      lineStyle:{width:1.2, type:'dashed', color:col, opacity:0.8},
+      itemStyle:{color:col, opacity:0.8}, data:pts});
+  });
   c.setOption({
     animation:false, backgroundColor:'transparent',
     grid:{left:70,right:36,top:20,bottom:56},
@@ -1249,8 +1420,7 @@ function updateExtraChart(){
                borderColor:'#30384a', backgroundColor:'#151922',
                fillerColor:'rgba(78,161,255,.15)', handleStyle:{color:'#4ea1ff'},
                textStyle:{color:'#8b93a7', fontSize:10}}],
-    series:[{name:row.k, type:'line', showSymbol:true, symbolSize:5, connectNulls:true,
-      lineStyle:{width:1.8, color:'#3ddc97'}, itemStyle:{color:'#3ddc97'}, data:row.pts}],
+    series:series,
   }, {replaceMerge:['series','dataZoom']});
 }
 
@@ -1270,7 +1440,8 @@ function renderExtraTable(){
 }
 
 function renderExtras(d){
-  STATE.extraRows = extraRowsOf(d.epochs||[]);
+  STATE.extraRows = extraRowsOf(d.epochs||[],
+      extraKeysUnion(d.epochs||[], STATE.compare));
   if(!STATE.extraPick || !STATE.extraRows.some(r=>r.k===STATE.extraPick))
     STATE.extraPick = STATE.extraRows.length ? STATE.extraRows[0].k : null;
   buildExtraButtons();
@@ -1291,6 +1462,7 @@ function render(d){
   $('logpath').textContent = (d.log ? d.log.split('/').pop() : '') +
     ' · 逐步指标: ' + (d.steps_csv ? d.steps_csv.split('/').slice(-2).join('/') : '未找到');
   renderRuns(d);
+  renderCmp(d);
   if(d.system){ try{ renderRes(d.system); }catch(e){ jsErr('资源渲染失败: '+e.message); } }
   if(!d.ok){ conn.textContent='✕ '+(d.error||'读取失败'); conn.className='meta dead'; return; }
   $('clock').textContent='服务器时间 '+d.server_time;
@@ -1347,7 +1519,11 @@ function render(d){
 
 async function tick(){
   try{
-    const q = STATE.run ? ('?run='+encodeURIComponent(STATE.run)) : '';
+    const parts=[];
+    if(STATE.run) parts.push('run='+encodeURIComponent(STATE.run));
+    // 对照选择随每次刷新一起带上；服务端按文件名解析，不接受任意路径
+    for(const n of STATE.cmpSel) parts.push('cmp='+encodeURIComponent(n));
+    const q = parts.length ? ('?'+parts.join('&')) : '';
     const r=await fetch('api/status'+q,{cache:'no-store'});
     render(await r.json());
   }catch(e){
@@ -1378,6 +1554,14 @@ function boot(){
     buildButtons('metricBtnsFs', ()=>{ if(charts['fschart']) charts['fschart'].__metric=curMetric; updateChart('fschart'); refreshButtons(); });
     const bc=document.querySelector('#bigchart');
     if(bc && bc.parentElement) bc.parentElement.addEventListener('dblclick', ()=>toggleFs(true));
+    // 对照面板：点按钮展开，点页面其它地方收起
+    const cbox=$('cmpbox'), cbtn=$('cmpbtn');
+    if(cbox && cbtn){
+      cbtn.addEventListener('click', e=>{ e.stopPropagation(); cbox.classList.toggle('open'); });
+      document.addEventListener('click', e=>{
+        if(!cbox.contains(e.target)) cbox.classList.remove('open');
+      });
+    }
     window.addEventListener('resize', ()=>{ Object.values(charts).forEach(c=>c&&c.resize()); });
   }catch(e){
     jsErr('图表初始化失败（数据仍会刷新）: '+e.message);
@@ -1496,8 +1680,11 @@ class Handler(BaseHTTPRequestHandler):
                 d = parse_log(log)
                 # 若外部评估脚本提供了 eval_results.jsonl，合并其指标
                 merge_eval_results(d, self.results_path)
-                # 消融对照：把其它 run 的曲线一并返回，前端叠加显示
-                d['compare'] = getattr(self, '_compare_cache', None) or []
+                # 对照曲线：--compare 预加载的（外部 JSONL）+ 页面勾选的历史日志
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                d['compare'] = (getattr(self, '_compare_cache', None) or []) + \
+                    load_compare_logs(q.get('cmp') or [], self.runs_dir)
+                d['run_basename'] = os.path.basename(log or '')
                 d['system'] = collect_system()
                 d['res_hist'] = res_history()
                 series = load_step_series(steps)
